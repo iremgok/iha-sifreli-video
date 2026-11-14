@@ -74,6 +74,7 @@ iha-sifreli-video/
 │   │   ├── packet.py            # başlık formatı                     ✅
 │   │   └── udp.py               # el sıkışma, parçalama, UdpSender/UdpReceiver ✅
 │   ├── video/source.py          # dosya/kamera/sentetik, JPEG        ✅
+│   ├── video/codec.py           # JPEG / H.264 kodlayıcı, otomatik çözücü ✅
 │   ├── experiments/
 │   │   ├── metrics.py           # entropi, korelasyon, NPCR/UACI, PSNR/SSIM ✅
 │   │   └── attacks.py           # bitflip, başlık, replay, drop, reorder    ✅
@@ -85,7 +86,7 @@ iha-sifreli-video/
 │   ├── udp_receiver.py          # YKİ: doğrula + çöz + göster        ✅
 │   ├── analyze_image_crypto.py  # AES vs kaotik görüntü analizi      ✅
 │   └── prepare_dataset.py       # kare klasörü → MP4                 ✅
-├── tests/                       # 13 test (güvenlik + UDP loopback)  ✅
+├── tests/                       # 19 test (güvenlik, UDP, codec, koruma) ✅
 ├── keys/                        # üretilen anahtarlar (git'e eklenmez)
 ├── notebooks/                   # grafikler / analiz
 ├── results/                     # çıktı görseller, CSV
@@ -119,32 +120,86 @@ python scripts/udp_sender.py --host 127.0.0.1 --port 5600 --video data/processed
 İki bilgisayarda: `--host` alıcının IP'si olur, `keys/` klasöründen İHA'ya `drone.key` + `gcs.pub`,
 YKİ'ye `gcs.key` + `drone.pub` kopyalanır. Wireshark'ta UDP 5600'ü izleyip yükün okunamadığını gösterin.
 
-**Örnek ölçüm (aynı makine, 640×360, 60 FPS, %1 datagram kaybı):** 8,25 Mbit/s,
-şifrele+imzala+gönder ort. 0,40 ms/kare, uçtan uca gecikme ort. 2,0 ms (p95 5,8 ms),
-125/150 kare alındı, alınan karelerin **125/125'i Ed25519 imzasıyla doğrulandı**, AEAD reddi 0.
+**Örnek ölçüm (VisDrone, aynı makine, 640×360 JPEG, 30 FPS, %2 datagram kaybı):** 12,7 Mbit/s,
+136/300 kare alındı, alınan karelerin **136/136'sı Ed25519 imzasıyla doğrulandı**, AEAD reddi 0.
+(Gecikme ölçerken `--show` kullanmayın; pencere çizimi p95 değerini şişirir.)
+
+### Codec seçimi: JPEG veya H.264
+
+Tüm scriptler `--codec jpeg|h264` alır (alıcı türü kendisi algılar). H.264 ayarları gerçek zamanlı
+İHA yayınına göredir: libx264 `ultrafast` + `zerolatency`, B-kare yok, I-kare aralığı = GOP imza aralığı.
+Kare türü (I/P) paket başlığındaki `FLAG_KEYFRAME` ile taşınır ve AEAD ile doğrulanır.
+
+```bash
+python scripts/demo.py --video data/processed/sample.mp4 --codec h264 --attack all
+python scripts/udp_sender.py --video data/processed/sample.mp4 --codec h264 --loss 0.01
+python scripts/udp_sender.py --video data/processed/sample.mp4 --codec h264 --loss 0.01 --protect all
+```
+
+**Koruma politikası (`--protect`):** Kritik paketlerin parçaları aynı `msg_id` ile iki kez gönderilir.
+Alıcı her parça için hangi kopya gelirse onu kullanır ve paket tamamlanınca geç gelen kopyaları atar.
+Böylece bir parçanın kayıp olasılığı p'den p²'ye düşer.
+
+| Politika | Ne iki kez gider | Bant genişliği (H.264) |
+|---|---|---|
+| `none` | hiçbir şey | 5,2 Mbit/s |
+| `key` | I-kareler + GOP imzası | 5,8 Mbit/s (+%10) |
+| `all` | her paket | 10,5 Mbit/s (yine de JPEG'den az) |
+
+VisDrone `uav0000086_00000_v`, 640×360, 300 kare:
+
+| | JPEG (q=80) | H.264 (CRF=23) |
+|---|---|---|
+| Ortalama kare boyutu | 51,9 KB | 21,0 KB (I ≈ 69 KB, P ≈ 19 KB) |
+| UDP parçası / kare | ≈ 39 | ≈ 16 |
+| Bant genişliği @30 FPS | 12,9 Mbit/s | 5,2 Mbit/s |
+| Kodlama + şifreleme + imza hızı | 270 FPS | 592 FPS |
 
 ### Deney: kayıp oranı taraması
 
 ```bash
 python scripts/loss_sweep.py --video data/processed/sample.mp4 --seeds 5
 ```
-`results/loss_sweep.csv` ve `results/loss_sweep.png` üretir (3 panel). Sentetik videoyla ilk sonuçlar
-(640×360, ≈13 parça/kare, GOP=30, 3 tohum):
+Senaryolar (`--scenarios`): `jpeg`, `h264`, `h264+key`, `h264+all` (varsayılan: dördü birden).
+Üretilenler: `results/loss_sweep.csv`, `results/loss_sweep.png` (3 panel: teslim, izlenebilirlik, bant genişliği),
+`results/signature_design.png` (imza tasarımı karşılaştırması). VisDrone sonuçları (3 tohum ortalaması):
 
-| Datagram kaybı | Kare kaybı | Tek kök özet (ilk tasarım) | Kare başı özet (mevcut) | Gecikme ort / p95 |
+**Bozulmadan izlenemeyen kare (%)** — hata yayılımı dahil*:
+
+| Datagram kaybı | JPEG (12,9 Mbit/s) | H.264 (5,2) | H.264 + I-kare/imza ×2 (5,8) | H.264 + tümü ×2 (10,5) |
 |---|---|---|---|---|
-| %0 | %0 | %100 | %100 | 0,3 / 0,9 ms |
-| %1 | %13 | **%0** | %100 | 0,4 / 1,0 ms |
-| %5 | %51 | %0 | %92 | 0,5 / 1,3 ms |
-| %10 | %75 | %0 | %85 | 0,7 / 1,8 ms |
+| %0,5 | %18 | %70 | %59 | **%2** |
+| %1 | %34 | %94 | %80 | **%2** |
+| %2 | %57 | %96 | %87 | **%12** |
+| %5 | %87 | %100 | %93 | **%37** |
+| %10 | %98 | %100 | %97 | %83 |
 
-Yorumlar:
-- (a) Ölçülen kare kaybı teorik `1-(1-p)^k` eğrisiyle örtüşüyor → kayıp, parça sayısıyla büyüyor.
-  Çözüm yönleri: daha düşük çözünürlük/bit hızı, H.264 (daha küçük kareler), FEC.
-- (b) Mevcut tasarımda %100'ün altına inilmesinin tek nedeni **imza paketinin kendisinin kaybolması**
-  (o GOP'un kareleri şifreyle doğrulanır ama imzasız kalır). İyileştirme: imza paketini 2 kez göndermek.
-- Hiçbir kayıp oranında AEAD reddi veya geçersiz imza oluşmadı: kayıp, sahte kabule yol açmıyor.
-- Gecikme loopback üzerinde ölçüldü (yalnız işlem maliyeti); gerçek telsiz bağlantısında ağ gecikmesi eklenir.
+**I-kare kaybı (%):** H.264'te %1 kayıpta %53, %5'te %100. `key` korumasıyla %5 kayba kadar **%0**, %10'da %30.
+
+**İmzayla doğrulanan alınan kare (%):** H.264'te %1–%10 kayıpta %92–97. İmza 2 kez gönderilince
+(`key`/`all`) %10 kayba kadar %98–100.
+
+\* Hata yayılımı modeli: bir P-kare kaybolursa sonraki I-kareye kadar tüm kareler bozuk sayılır
+(`video/codec.py: clean_frames`). Bu katı bir üst sınırdır; gerçek çözücüler hatayı kısmen gizler.
+Kayıp benzetimi bağımsızdır (burst değil) ve kopyalar art arda gönderilir. Gerçek telsizde ani kayıplara
+karşı kopyalar zamanda aralıklı gönderilmeli (interleaving). Uçtan uca gecikme tüm koşularda ort. 0,7–1,4 ms (loopback).
+
+Yorumlar (raporun tartışma bölümü):
+- **Ölçülen kayıp teorik `1-(1-p^c)^k` ile örtüşüyor** (k = parça sayısı, c = kopya sayısı).
+- **H.264 ikilemi:** H.264 2,5 kat daha az bant genişliği kullanıyor ve yarı yarıya daha az kare kaybediyor.
+  Ama P-kareler birbirine bağımlı olduğu için izlenebilir kare oranı JPEG'den **kötü**.
+- **Yalnız I-kareyi korumak yetmiyor (ölçülmüş bulgu):** `key` koruması I-kare kaybını %5 kayba kadar sıfırlıyor
+  ve maliyeti yalnızca +%10. Ama izlenebilirliği az iyileştiriyor (%1 kayıpta %94 → %80). Çünkü bozulmanın
+  asıl kaynağı bir GOP'taki 29 P-kareden herhangi birinin kaybı. I-kare koruması bir sonraki GOP'un
+  temiz başlamasını garanti ediyor; ancak GOP içindeki P-kare kaybı yine sonraki tüm kareleri bozuyor.
+- **Her şeyi korumak (`all`) en iyi sonuç:** H.264 + tümü ×2, JPEG'den **daha az** bant genişliğiyle (10,5'e karşı
+  12,9 Mbit/s) %1 kayıpta izlenemeyen kareyi %34'ten %2'ye indiriyor. Yani aynı bant bütçesinde
+  "verimli sıkıştırma + tekrar" stratejisi, "sıkıştırmasız bağımsız kare" stratejisinden üstün.
+- **Daha da iyi olabilir:** kısa GOP (ör. 10) / intra-refresh, kopya yerine XOR/Reed-Solomon FEC (daha az ek yük),
+  NACK ile yeniden gönderim (gecikme pahasına).
+- **İmza tasarımı:** Tek kök özet %0,5 kayıpta çöküyor. Kare başı özet listesi + imzanın 2 kez gönderilmesi
+  %10 kayba kadar alınan karelerin ≥%98'ini imzayla doğruluyor.
+- **Hiçbir koşuda (96 koşu) AEAD reddi veya geçersiz imza oluşmadı.** Kayıp, sahte bir karenin kabul edilmesine yol açmıyor.
 
 ### UDP protokolü
 ```
@@ -162,8 +217,8 @@ Kapanış:     AEAD ile mühürlenmiş BYE (sahte "kapat" mesajı kabul edilmez)
 | **1. Ortam & veri** | 2 | Ortam kurulumu, VisDrone/UAV123 indirme, MP4'e dönüştürme | `data/processed/*.mp4` |
 | **2. Temel kriptografi** ✅ | 3 | AEAD kare şifreleme, imzalı ECDH, testler | iskelette hazır |
 | **3. Doğrulama** ✅ | 4 | GOP imzası, replay penceresi, saldırı simülasyonu | `demo.py --attack all` |
-| **4. Ağ katmanı** ✅ | 5–6 | UDP + parçalama, imza bekletme, kısmi GOP doğrulama. Kalan: kayıp oranı (%0–10) × kare kaybı / gecikme grafiği | `udp_sender.py`, `udp_receiver.py` |
-| **5. Video kriptolojisi deneyleri** | 6–7 | (a) Tam kare AEAD, (b) yalnız I-kare (H.264 NAL) şifreleme, (c) ROI şifreleme, (d) kaotik yöntem | Karşılaştırma tablosu |
+| **4. Ağ katmanı** ✅ | 5–6 | UDP + parçalama, imza bekletme, kısmi GOP doğrulama, kayıp taraması | `udp_sender.py`, `udp_receiver.py`, `loss_sweep.py` |
+| **5. Video kriptolojisi deneyleri** ◐ | 6–7 | ✅ H.264 desteği, JPEG karşılaştırması, I-kare/imza/tümü koruması (`--protect`). Kalan: (b) yalnız I-kare şifreleme, (c) ROI şifreleme ölçümü, kısa GOP / FEC denemesi | Karşılaştırma tablosu |
 | **6. Ölçüm & analiz** | 8 | Entropi, histogram, korelasyon, NPCR/UACI, anahtar hassasiyeti; FPS, gecikme, ek yük, CPU; AES-GCM vs ChaCha20 | Grafikler (`notebooks/`) |
 | **7. Rapor & sunum** | 9–10 | Rapor, canlı demo (saldırı yakalanırken), sınırlamalar | `docs/rapor/` |
 
@@ -180,7 +235,7 @@ Kapanış:     AEAD ile mühürlenmiş BYE (sahte "kapat" mesajı kabul edilmez)
   GOP'ların %100'ü doğrulanamadı. İmza yükü kare başı özet listesine çevrildi (GOP başına +960 B);
   artık gelen her kare ayrı ayrı doğrulanıyor. Daha küçük yük için alternatif: Merkle ağacı.
 - Parçalama "önce mühürle, sonra parçala": tek parça kaybı = tüm kare kaybı
-  (%1 datagram kaybı ≈ %13–17 kare kaybı, 640×360 JPEG ≈ 13 parça/kare). Alternatif: FEC veya parça başına AEAD.
+  (VisDrone 640×360: JPEG ≈ 39 parça/kare → %1 datagram kaybı ≈ %34 kare kaybı). Alternatif: FEC veya parça başına AEAD.
 - Kaynak IP filtresi yalnızca kolaylık içindir; güvenlik AEAD ve imzadan gelir.
 - Saldırgan İHA'nın eski hello mesajını tekrar yollayabilir, ancak efemeral gizli anahtarı bilmediği için oturum anahtarını elde edemez.
 - Anahtar dağıtımı / sertifika (PKI) kapsam dışı; kimlik anahtarları önceden yüklenmiş varsayılıyor.

@@ -5,5 +5,4 @@ scikit-image>=0.22
 matplotlib>=3.8
 pyyaml>=6
 pytest>=8
-# İsteğe bağlı (H.264 / NAL seviyesinde seçici şifreleme için):
-# av>=12
+av>=12            # H.264 (libx264) kodlama/çözme

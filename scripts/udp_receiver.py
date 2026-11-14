@@ -14,7 +14,7 @@ import cv2  # noqa: E402
 
 from uavsec.crypto.keys import load_private, load_public  # noqa: E402
 from uavsec.transport.udp import UdpReceiver  # noqa: E402
-from uavsec.video.source import decode_jpeg  # noqa: E402
+from uavsec.video.codec import AutoDecoder  # noqa: E402
 
 
 def main():
@@ -35,9 +35,12 @@ def main():
     print(f"Oturum kuruldu: {keys.session_id.hex()}  İHA={r.peer[0]}:{r.peer[1]}")
 
     writer, n = None, 0
+    dec = AutoDecoder()                       # JPEG / H.264 otomatik algılanır
     for data in r.frames(a.idle):
-        img = decode_jpeg(data)
         n += 1
+        img = dec.decode(data)
+        if img is None:                       # H.264: kayıp sonrası I-kare beklenirken
+            continue
         if a.save:
             if writer is None:
                 Path(a.save).parent.mkdir(parents=True, exist_ok=True)
@@ -60,6 +63,9 @@ def main():
     print("\n--- Özet ---")
     print(f"kabul edilen kare : {s.frames_ok}")
     print(f"tamamlanamayan    : {r.reasm.expired} (parça kaybı)")
+    print(f"atılan kopya parça: {r.reasm.duplicates} (koruma kopyaları)")
+    if dec.errors:
+        print(f"çözülemeyen kare  : {dec.errors} (H.264 hata yayılımı)")
     print(f"reddedilen        : AEAD={s.rejected_tag} replay={s.rejected_replay} format={s.rejected_format}")
     print(f"GOP imzası        : tam={s.gop_ok} kısmi={s.gop_partial} GEÇERSİZ={s.gop_fail}")
     print(f"imzayla doğrulanan: {s.frames_signed}/{s.frames_ok} kare")

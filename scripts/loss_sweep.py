@@ -1,16 +1,26 @@
-"""Deney: datagram kayıp oranı -> kare kaybı, imza doğrulama oranı, uçtan uca gecikme.
+"""Deney: datagram kayıp oranı -> kare kaybı, hata yayılımı, imza doğrulama, bant genişliği.
 
-Her kayıp oranı için birkaç tohum (seed) ile UDP loopback üzerinden gerçek
-UdpSender/UdpReceiver çalıştırılır. Çıktılar: results/loss_sweep.csv ve results/loss_sweep.png
+Senaryo = codec + koruma politikası (bkz. transport/udp.py PROTECT):
+  jpeg        JPEG, korumasız
+  h264        H.264, korumasız
+  h264+key    H.264, I-kareler ve GOP imzası 2 kez gönderilir
+  h264+all    H.264, her paket 2 kez gönderilir
 
-  python scripts/loss_sweep.py
-  python scripts/loss_sweep.py --video data/processed/sample.mp4 --frames 300 --seeds 5
+Her senaryo ve kayıp oranı için birkaç tohumla UDP loopback üzerinden gerçek
+UdpSender/UdpReceiver çalıştırılır. Çıktılar (results/):
+  loss_sweep.csv        tüm koşular
+  loss_sweep.png        teslim edilen kare, bozulmadan izlenebilen kare, bant genişliği
+  signature_design.png  ilk (tek kök) vs mevcut (kare başı özet) GOP imza tasarımı
+
+  python scripts/loss_sweep.py --video data/processed/sample.mp4 --seeds 3
+  python scripts/loss_sweep.py --scenarios jpeg,h264 --crf 28
 """
 import argparse
 import csv
 import math
 import statistics
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -22,15 +32,38 @@ import numpy as np  # noqa: E402
 from uavsec.crypto.aead import TAG_LEN  # noqa: E402
 from uavsec.crypto.keys import new_identity  # noqa: E402
 from uavsec.transport.packet import HDR  # noqa: E402
-from uavsec.transport.udp import CHUNK, UdpReceiver, UdpSender  # noqa: E402
-from uavsec.video.source import encode_jpeg, frames  # noqa: E402
+from uavsec.transport.udp import CHUNK, FRAG, PROTECT, UdpReceiver, UdpSender  # noqa: E402
+from uavsec.video.codec import clean_frames, make_encoder  # noqa: E402
+from uavsec.video.source import frames  # noqa: E402
 
-# Grafik renkleri (doğrulanmış varsayılan palet, açık tema; bkz. dataviz palette.md)
-BLUE, BLUE_LIGHT, ORANGE = "#2a78d6", "#86b6ef", "#eb6834"
+# Grafik renkleri: doğrulanmış varsayılan kategorik palet, sabit sırada (açık tema)
 SURFACE, INK, INK2, MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#898781", "#e1e0d9"
+STYLE = {  # senaryo: (renk, işaret, etiket)
+    "jpeg": ("#2a78d6", "o", "JPEG"),
+    "h264": ("#eb6834", "s", "H.264"),
+    "h264+key": ("#1baf7a", "^", "H.264 + I-kare/imza ×2"),
+    "h264+all": ("#eda100", "D", "H.264 + tümü ×2"),
+    "jpeg+key": ("#e87ba4", "v", "JPEG + imza ×2"),
+    "jpeg+all": ("#008300", "P", "JPEG + tümü ×2"),
+}
+SIG_LEN_EST = 16 + 30 * 32 + 64  # GOP imza yükü (bant genişliği tahmini için)
 
 
-def run_once(jpegs: list[bytes], loss: float, seed: int, gop: int, fps: float) -> dict:
+def parse_scenario(s: str) -> tuple[str, str]:
+    codec, _, protect = s.partition("+")
+    return codec, protect or "none"
+
+
+def encode_all(codec: str, imgs, gop: int, fps: int, quality: int, crf: int) -> list[tuple[bytes, bool]]:
+    h, w = imgs[0].shape[:2]
+    enc = make_encoder(codec, width=w, height=h, fps=fps, gop=gop, quality=quality, crf=crf)
+    out = []
+    for img in imgs:
+        out += enc.encode(img)
+    return out + enc.flush()
+
+
+def run_once(encoded, loss: float, seed: int, gop: int, fps: float, protect: str) -> dict:
     drone, gcs = new_identity(), new_identity()
     r = UdpReceiver(gcs, drone.public_key(), port=0, host="127.0.0.1")
     got = []
@@ -41,25 +74,31 @@ def run_once(jpegs: list[bytes], loss: float, seed: int, gop: int, fps: float) -
 
     t = threading.Thread(target=rx)
     t.start()
-    s = UdpSender(("127.0.0.1", r.port), drone, gcs.public_key(), gop_size=gop, loss=loss, seed=seed)
+    s = UdpSender(("127.0.0.1", r.port), drone, gcs.public_key(), gop_size=gop, loss=loss,
+                  seed=seed, protect=protect)
     s.handshake()
     period, t_next = 1.0 / fps, time.perf_counter()
-    for jpg in jpegs:
-        s.send_frame(jpg)
+    for data, key in encoded:
+        s.send_frame(data, key)
         t_next += period
         time.sleep(max(0.0, t_next - time.perf_counter()))
     s.close()
     t.join(20)
 
-    st, n = r.rx.stats, len(jpegs)
+    st, n = r.rx.stats, len(encoded)
+    keys = [k for _, k in encoded]
+    received = [seq in r.received_seqs for seq in s.frame_seqs]
+    clean = clean_frames(keys, received)
     lat = sorted(r.latencies_ms) or [float("nan")]
+    n_key = max(sum(keys), 1)
     return {
         "loss_pct": loss * 100,
         "seed": seed,
-        "frame_loss_pct": (1 - st.frames_ok / n) * 100,
-        # Eski tasarım (GOP için tek kök özet): yalnız TÜM kareleri gelen GOP doğrulanabilirdi
+        "frame_loss_pct": (1 - sum(received) / n) * 100,
+        "key_loss_pct": sum(k and not g for k, g in zip(keys, received)) / n_key * 100,
+        # H.264: kayıp kareden sonraki P-kareler de bozulur; JPEG'de bu = frame_loss_pct
+        "clean_loss_pct": (1 - sum(clean) / n) * 100,
         "old_gop_verified_pct": st.gop_ok / (n // gop) * 100,
-        # Mevcut tasarım (kare başı özet listesi): alınan karelerin imzayla doğrulanan payı
         "new_frames_signed_pct": st.frames_signed / max(st.frames_ok, 1) * 100,
         "lat_mean_ms": statistics.fmean(lat),
         "lat_p95_ms": lat[max(0, math.ceil(len(lat) * 0.95) - 1)],
@@ -68,102 +107,162 @@ def run_once(jpegs: list[bytes], loss: float, seed: int, gop: int, fps: float) -
     }
 
 
-def plot(rows: list[dict], theory: dict[float, float], frags: float, out: Path, title_note: str):
+def scenario_info(encoded, protect: str, gop: int, losses) -> dict:
+    p_c, k_c, s_c = PROTECT[protect]
+    sizes = [len(d) + HDR.size + TAG_LEN for d, _ in encoded]
+    ks = [math.ceil(sz / CHUNK) for sz in sizes]
+    cs = [k_c if key else p_c for _, key in encoded]
+    wire = sum((sz + k * FRAG.size) * c for sz, k, c in zip(sizes, ks, cs))
+    wire += (len(encoded) // gop) * (SIG_LEN_EST + HDR.size + TAG_LEN + FRAG.size) * s_c
+    return {
+        "kb": statistics.fmean(sizes) / 1024,
+        "dgrams": statistics.fmean(k * c for k, c in zip(ks, cs)),
+        "mbps": wire * 8 * 30 / len(sizes) / 1e6,
+        # bir kare, parçalarının her biri için en az bir kopya ulaşırsa tamamlanır
+        "theory": {p: statistics.fmean(1 - (1 - (p / 100) ** c) ** k for k, c in zip(ks, cs)) * 100
+                   for p in losses},
+    }
+
+
+def _style():
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-
     plt.rcParams.update({
         "font.family": "DejaVu Sans", "font.size": 10, "axes.edgecolor": MUTED,
         "axes.labelcolor": INK2, "xtick.color": MUTED, "ytick.color": MUTED,
         "axes.spines.top": False, "axes.spines.right": False,
     })
-    losses = sorted({r["loss_pct"] for r in rows})
+    return plt
 
-    def agg(key):
-        vals = [[r[key] for r in rows if r["loss_pct"] == p] for p in losses]
-        return (np.array([statistics.fmean(v) for v in vals]),
-                np.array([min(v) for v in vals]), np.array([max(v) for v in vals]))
 
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6), facecolor=SURFACE)
+def _agg(rows, key, losses):
+    vals = [[r[key] for r in rows if r["loss_pct"] == p] for p in losses]
+    return (np.array([statistics.fmean(v) for v in vals]),
+            np.array([min(v) for v in vals]), np.array([max(v) for v in vals]))
+
+
+def _axes(plt, n, width=5.2):
+    fig, axes = plt.subplots(1, n, figsize=(width * n, 4.8), facecolor=SURFACE)
+    axes = np.atleast_1d(axes)
     for ax in axes:
         ax.set_facecolor(SURFACE)
         ax.grid(axis="y", color=GRID, linewidth=0.8)
         ax.set_axisbelow(True)
-        ax.set_xlabel("Datagram kayıp oranı (%)")
-        ax.set_xlim(-0.3, max(losses) + 0.3)
+    return fig, axes
 
-    def series(ax, key, color, label, marker="o", ls="-"):
-        m, lo, hi = agg(key)
-        ax.fill_between(losses, lo, hi, color=color, alpha=0.15, linewidth=0)
-        ax.plot(losses, m, color=color, linewidth=2, linestyle=ls, marker=marker, markersize=6,
-                markeredgecolor=SURFACE, markeredgewidth=1.5, label=label)
-        return m
 
-    # (a) Kare kaybı
-    ax = axes[0]
-    m = series(ax, "frame_loss_pct", BLUE, "Ölçülen")
-    ax.plot(losses, [theory[p] for p in losses], color=MUTED, linewidth=1.5, linestyle="--",
-            label=f"Teorik 1-(1-p)^k, k≈{frags:.1f} parça/kare")
-    ax.set_ylabel("Kare kaybı (%)")
-    ax.set_title("(a) Parçalama kaybı büyütür", loc="left", color=INK, fontsize=11)
-    ax.annotate(f"%{m[-1]:.0f}", (losses[-1], m[-1]), textcoords="offset points", xytext=(-4, 8),
-                ha="right", color=INK2, fontsize=9)
-    ax.legend(frameon=False, loc="upper left", fontsize=9, labelcolor=INK2)
+def _series(ax, losses, rows, key, color, marker, label):
+    m, lo, hi = _agg(rows, key, losses)
+    ax.fill_between(losses, lo, hi, color=color, alpha=0.15, linewidth=0)
+    ax.plot(losses, m, color=color, linewidth=2, marker=marker, markersize=6,
+            markeredgecolor=SURFACE, markeredgewidth=1.5, label=label)
+    return m
 
-    # (b) İmza doğrulama: eski vs mevcut tasarım
-    ax = axes[1]
-    series(ax, "new_frames_signed_pct", BLUE, "Kare başı özet listesi (mevcut)")
-    series(ax, "old_gop_verified_pct", ORANGE, "Tek kök özet (ilk tasarım)", marker="s")
-    ax.set_ylim(-4, 104)
-    ax.set_ylabel("İmzayla doğrulanabilen (%)")
-    ax.set_title("(b) GOP imza tasarımı: kayba dayanıklılık", loc="left", color=INK, fontsize=11)
-    ax.legend(frameon=False, loc="center right", fontsize=9, labelcolor=INK2)
 
-    # (c) Gecikme
-    ax = axes[2]
-    series(ax, "lat_p95_ms", BLUE_LIGHT, "p95")
-    series(ax, "lat_mean_ms", BLUE, "Ortalama")
-    ax.set_ylim(bottom=0)
-    ax.set_ylabel("Uçtan uca gecikme (ms)")
-    ax.set_title("(c) Gecikme: tüm kayıp oranlarında düşük", loc="left", color=INK, fontsize=11)
-    ax.legend(frameon=False, loc="upper left", fontsize=9, labelcolor=INK2)
-
-    fig.suptitle("Kayıplı UDP kanalında şifreli İHA video iletimi", x=0.01, ha="left",
-                 color=INK, fontsize=13, fontweight="bold")
-    fig.text(0.01, 0.005, f"{title_note}. Çizgi: ortalama, bant: tohumlar arası min–maks.",
-             color=MUTED, fontsize=8.5)
-    fig.tight_layout(rect=(0, 0.03, 1, 0.95))
+def _finish(fig, title, note, out, top=0.95):
+    lines = textwrap.wrap(note, int(fig.get_figwidth() * 14))
+    fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=13, fontweight="bold")
+    fig.text(0.01, 0.005, "\n".join(lines), color=MUTED, fontsize=8.5, va="bottom")
+    fig.tight_layout(rect=(0, 0.035 * len(lines), 1, top))
     fig.savefig(out, dpi=160, facecolor=SURFACE)
+
+
+def _style_of(sc):
+    return STYLE.get(sc, (MUTED, "x", sc))
+
+
+def plot_scenarios(rows, info, out, note):
+    plt = _style()
+    losses = sorted({r["loss_pct"] for r in rows})
+    scen = list(info)
+    fig, axes = _axes(plt, 3)
+
+    for ax, key, ylabel, title in (
+        (axes[0], "frame_loss_pct", "Teslim edilemeyen kare (%)", "(a) Teslim edilemeyen kare"),
+        (axes[1], "clean_loss_pct", "Bozulmadan izlenemeyen kare (%)",
+         "(b) Hata yayılımı dahil (izlenebilirlik)"),
+    ):
+        for sc in scen:
+            color, mk, name = _style_of(sc)
+            _series(ax, losses, [r for r in rows if r["scenario"] == sc], key, color, mk, name)
+        ax.set_ylim(-3, 103)
+        ax.set_xlabel("Datagram kayıp oranı (%)")
+        ax.set_ylabel(ylabel)
+        ax.set_title(title, loc="left", color=INK, fontsize=11)
+    for sc in scen:
+        axes[0].plot(losses, [info[sc]["theory"][p] for p in losses], color=MUTED, linewidth=1, linestyle=":")
+    axes[0].plot([], [], color=MUTED, linewidth=1, linestyle=":", label="Teorik 1-(1-p^c)^k")
+    handles, labels = axes[0].get_legend_handles_labels()   # tüm paneller için ortak tek açıklama
+    fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.01, 0.935), ncol=len(labels),
+               frameon=False, fontsize=9, labelcolor=INK2, handlelength=2.5)
+
+    ax = axes[2]
+    x = np.arange(len(scen))
+    vals = [info[sc]["mbps"] for sc in scen]
+    ax.bar(x, vals, width=0.6, color=[_style_of(sc)[0] for sc in scen], edgecolor=SURFACE, linewidth=2)
+    for xi, v, sc in zip(x, vals, scen):
+        ax.annotate(f"{v:.1f}\n≈{info[sc]['dgrams']:.0f} dgram/kare", (xi, v), textcoords="offset points",
+                    xytext=(0, 4), ha="center", va="bottom", color=INK2, fontsize=8.5)
+    ax.set_xticks(x, [_style_of(sc)[2].replace(" + ", "\n+ ") for sc in scen], fontsize=8.5)
+    ax.set_ylim(0, max(vals) * 1.25)
+    ax.set_ylabel("Bant genişliği @30 FPS (Mbit/s)")
+    ax.set_title("(c) Bedeli: bant genişliği", loc="left", color=INK, fontsize=11)
+
+    _finish(fig, "Kayıplı UDP kanalında şifreli İHA videosu: codec ve koruma politikası", note, out, top=0.88)
+
+
+def plot_signature(rows, out, note):
+    plt = _style()
+    losses = sorted({r["loss_pct"] for r in rows})
+    fig, axes = _axes(plt, 1, width=7.5)
+    ax = axes[0]
+    _series(ax, losses, rows, "new_frames_signed_pct", "#2a78d6", "o", "Kare başı özet listesi (mevcut)")
+    _series(ax, losses, rows, "old_gop_verified_pct", "#eb6834", "s", "Tek kök özet (ilk tasarım)")
+    ax.set_ylim(-4, 104)
+    ax.set_xlabel("Datagram kayıp oranı (%)")
+    ax.set_ylabel("İmzayla doğrulanabilen (%)")
+    ax.legend(frameon=False, loc="center right", fontsize=9, labelcolor=INK2)
+    _finish(fig, "GOP imza tasarımı: kayba dayanıklılık", note, out)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", default=None)
     ap.add_argument("--frames", type=int, default=300)
+    ap.add_argument("--scenarios", default="jpeg,h264,h264+key,h264+all")
     ap.add_argument("--losses", default="0,0.5,1,2,3,5,7.5,10", help="yüzde olarak")
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--gop", type=int, default=30)
-    ap.add_argument("--fps", type=float, default=120)
+    ap.add_argument("--fps", type=float, default=120, help="gönderim hızı (ölçümü hızlandırmak için)")
+    ap.add_argument("--quality", type=int, default=80, help="JPEG kalitesi")
+    ap.add_argument("--crf", type=int, default=23, help="H.264 CRF")
     ap.add_argument("--out", default="results")
     a = ap.parse_args()
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    jpegs = [encode_jpeg(img) for img in frames(a.video, limit=a.frames)]
-    per_frame_k = [math.ceil((len(j) + HDR.size + TAG_LEN) / CHUNK) for j in jpegs]
-    frags = statistics.fmean(per_frame_k)
+    imgs = list(frames(a.video, limit=a.frames))
     losses = [float(x) for x in a.losses.split(",")]
-    theory = {p: statistics.fmean(1 - (1 - p / 100) ** k for k in per_frame_k) * 100 for p in losses}
+    scenarios = a.scenarios.split(",")
 
-    rows = []
-    for p in losses:
-        for seed in range(a.seeds):
-            row = run_once(jpegs, p / 100, seed, a.gop, a.fps)
-            rows.append(row)
-            print(f"kayıp %{p:<4} seed {seed}: kare kaybı %{row['frame_loss_pct']:5.1f}  "
-                  f"eski %{row['old_gop_verified_pct']:5.1f}  yeni %{row['new_frames_signed_pct']:5.1f}  "
-                  f"gecikme {row['lat_mean_ms']:.2f}/{row['lat_p95_ms']:.2f} ms")
+    rows, info, cache = [], {}, {}
+    for sc in scenarios:
+        codec, protect = parse_scenario(sc)
+        if codec not in cache:
+            cache[codec] = encode_all(codec, imgs, a.gop, 30, a.quality, a.crf)
+        encoded = cache[codec]
+        info[sc] = scenario_info(encoded, protect, a.gop, losses)
+        print(f"\n[{sc}] ort. {info[sc]['kb']:.1f} KB/kare, ≈{info[sc]['dgrams']:.1f} datagram/kare, "
+              f"{info[sc]['mbps']:.2f} Mbit/s @30 FPS")
+        for p in losses:
+            for seed in range(a.seeds):
+                row = {"scenario": sc, "codec": codec, "protect": protect,
+                       **run_once(encoded, p / 100, seed, a.gop, a.fps, protect)}
+                rows.append(row)
+                print(f"  kayıp %{p:<4} seed {seed}: teslim edilemeyen %{row['frame_loss_pct']:5.1f}  "
+                      f"I-kare kaybı %{row['key_loss_pct']:5.1f}  bozuk dahil %{row['clean_loss_pct']:5.1f}  "
+                      f"imzalı %{row['new_frames_signed_pct']:5.1f}")
 
     with open(out / "loss_sweep.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -171,12 +270,17 @@ def main():
         w.writerows(rows)
 
     src = Path(a.video).name if a.video else "sentetik video"
-    note = (f"{src}, 640×360 JPEG, {a.frames} kare, {a.fps:g} FPS, GOP={a.gop}, "
-            f"{a.seeds} tohum, AES-256-GCM, UDP loopback")
-    plot(rows, theory, frags, out / "loss_sweep.png", note)
+    h, w_ = imgs[0].shape[:2]
+    note = (f"{src}, {w_}×{h}, {a.frames} kare, GOP={a.gop}, JPEG q={a.quality}, H.264 CRF={a.crf} "
+            f"(ultrafast, zerolatency), {a.seeds} tohum, AES-256-GCM, UDP loopback, bağımsız (burst olmayan) "
+            "kayıp. Çizgi: ortalama, bant: min–maks. Bozulmadan izlenebilirlik, bir P-kare kaybını sonraki "
+            "I-kareye kadar yayılmış sayan katı bir modeldir.")
+    plot_scenarios(rows, info, out / "loss_sweep.png", note)
+    plot_signature([r for r in rows if r["scenario"] == scenarios[0]], out / "signature_design.png",
+                   f"{_style_of(scenarios[0])[2]}. " + note)
     bad = sum(r["aead_rejects"] + r["gop_invalid"] for r in rows)
     print(f"\nToplam AEAD reddi + geçersiz imza: {bad} (kayıp hiçbir zaman sahte kabul üretmemeli)")
-    print(f"Kaydedildi: {out / 'loss_sweep.csv'}, {out / 'loss_sweep.png'}")
+    print(f"Kaydedildi: {out / 'loss_sweep.csv'}, {out / 'loss_sweep.png'}, {out / 'signature_design.png'}")
 
 
 if __name__ == "__main__":

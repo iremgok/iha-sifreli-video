@@ -11,7 +11,7 @@ from cryptography.exceptions import InvalidTag
 from uavsec.auth.replay import ReplayWindow
 from uavsec.auth.signer import MISSING, OK, GopSigner, GopVerifier, signed_range
 from uavsec.crypto.aead import FrameCipher
-from uavsec.transport.packet import FLAG_BYE, FLAG_SIG, FLAG_VIDEO, Header
+from uavsec.transport.packet import FLAG_BYE, FLAG_KEYFRAME, FLAG_SIG, FLAG_VIDEO, Header
 
 # İmza paketi, kapsadığı karelerden önce gelirse bu kadar seq boyunca bekletilir.
 SIG_GRACE = 64
@@ -28,10 +28,12 @@ class Sender:
         self.seq += 1
         return s
 
-    def send_frame(self, frame_bytes: bytes) -> list[bytes]:
+    def send_frame(self, frame_bytes: bytes, keyframe: bool = False) -> list[bytes]:
+        """keyframe bayrağı başlıkta taşınır; başlık AAD olduğu için o da doğrulanır."""
         ts = time.time_ns() // 1000
         seq = self._next()
-        pkt = self.cipher.seal(seq, ts, FLAG_VIDEO, frame_bytes)
+        flags = FLAG_VIDEO | (FLAG_KEYFRAME if keyframe else 0)
+        pkt = self.cipher.seal(seq, ts, flags, frame_bytes)
         out = [pkt]
         sig = self.signer.add(seq, pkt)
         if sig is not None:
