@@ -33,7 +33,12 @@ def main():
                     help="seçici şifreleme politikası (her durumda tamamı doğrulanır)")
     ap.add_argument("--gop", type=int, default=30)
     ap.add_argument("--attack", default="none",
-                    choices=["none", "bitflip", "header", "replay", "drop", "reorder", "all"])
+                    choices=["none", "bitflip", "header", "replay", "drop", "reorder", "all",
+                             "forge", "dropsig"],
+                    help="all = dış saldırgan (bitflip+header+replay+drop+reorder); "
+                         "forge = içeriden sahte kare (oturum anahtarlı); dropsig = imza paketlerini sil")
+    ap.add_argument("--delivery", default="immediate", choices=["immediate", "verified"],
+                    help="verified: yalnız Ed25519 imzası doğrulanmış kareleri teslim et (adli mod)")
     ap.add_argument("--save", default=None)
     a = ap.parse_args()
 
@@ -75,25 +80,41 @@ def main():
         channel = attacks.drop(channel, 0.02, seed=1)
     if att in ("reorder", "all"):
         channel = attacks.reorder(channel)
+    if att == "forge":
+        channel = attacks.forge_insider(channel, k_drone, a.alg, index=7)
+    if att == "dropsig":
+        channel = attacks.drop_signatures(channel)
 
     # 5) Yer istasyonu: doğrula + çöz
-    rx = Receiver(k_gcs, drone_id.public_key(), a.alg)
+    rx = Receiver(k_gcs, drone_id.public_key(), a.alg, delivery=a.delivery)
     dec = AutoDecoder()
     writer = None
-    t0 = time.perf_counter()
-    for pkt in channel:
-        pt = rx.receive(pkt)
-        if pt is None or not a.save:
-            continue
+    delivered = 0
+
+    def show(pt):
+        nonlocal writer, delivered
+        delivered += 1
+        if not a.save:
+            return
         img = dec.decode(pt)
         if img is None:
-            continue
+            return
         if writer is None:
             Path(a.save).parent.mkdir(parents=True, exist_ok=True)
             h, w = img.shape[:2]
             writer = cv2.VideoWriter(a.save, cv2.VideoWriter_fourcc(*"mp4v"), 30, (w, h))
         writer.write(img)
+
+    t0 = time.perf_counter()
+    for pkt in channel:
+        pt = rx.receive(pkt)
+        if pt is not None:
+            show(pt)
+        for _, f in rx.pop_ready():
+            show(f)
     rx.flush()
+    for _, f in rx.pop_ready():
+        show(f)
     t_dec = time.perf_counter() - t0
     if writer:
         writer.release()
@@ -106,6 +127,9 @@ def main():
     print(f"[ret]       AEAD={s.rejected_tag}  replay={s.rejected_replay}  format={s.rejected_format}")
     print(f"[GOP imza]  tam={s.gop_ok}  kısmi={s.gop_partial}  GEÇERSİZ={s.gop_fail}"
           f"  (imzayla doğrulanan kare: {s.frames_signed}/{s.frames_ok})")
+    print(f"[alarm]     imza alarmı={s.sig_alarms} (imzasız kare {s.frames_unsigned})  sahte kare={s.frames_forged}")
+    print(f"[teslim]    {a.delivery}: {delivered} kare uygulamaya/ekrana verildi"
+          + (f" (tutulan {s.frames_withheld})" if a.delivery == "verified" else ""))
     for e in s.events[:10]:
         print("   -", e)
 

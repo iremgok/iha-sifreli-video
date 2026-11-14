@@ -54,32 +54,35 @@ class GopVerifier:
     def add(self, seq: int, packet: bytes) -> None:
         self._digests[seq] = hashlib.sha256(packet).digest()
 
-    def verify(self, sig_payload: bytes) -> tuple[str, list[int], int]:
-        """(durum, eksik_seq_listesi, eşleşen_kare_sayısı).
+    def verify(self, sig_payload: bytes) -> tuple[str, list[int], list[int], list[int]]:
+        """(durum, eksik_seq'ler, eşleşen_seq'ler, uyuşmayan_seq'ler).
 
         durum: OK (hepsi geldi ve eşleşti), MISSING (gelenler eşleşti, bazıları yok),
-               INVALID (imza geçersiz veya gelen bir kare imzalanan özetle uyuşmuyor).
+               INVALID (imza geçersiz VEYA en az bir kare imzalanan özetle uyuşmuyor).
+        İmza geçerliyse her kare tek tek sınıflandırılır: uyuşmayan (sahte) kareler ayıklanıp
+        geri kalan meşru kareler yine kullanılabilir. İmza geçersizse hiçbir kare eşleşmiş sayılmaz.
         Video paketlerinin seq'leri GOP içinde ardışıktır (imza paketi GOP'tan sonra gelir).
         """
         msg, sig = sig_payload[:-SIG_LEN], sig_payload[-SIG_LEN:]
         try:
             self._pub.verify(sig, msg)
         except InvalidSignature:
-            return INVALID, [], 0
+            return INVALID, [], [], []
         first, last = _HDR.unpack_from(msg)
         body = msg[_HDR.size:]
         if len(body) != (last - first + 1) * DIGEST_LEN:
-            return INVALID, [], 0
-        missing, matched = [], 0
+            return INVALID, [], [], []
+        missing, matched, bad = [], [], []
         for i, s in enumerate(range(first, last + 1)):
             have = self._digests.get(s)
             if have is None:
                 missing.append(s)
             elif have == body[i * DIGEST_LEN:(i + 1) * DIGEST_LEN]:
-                matched += 1
+                matched.append(s)
             else:
-                return INVALID, [], matched
-        return (MISSING if missing else OK), missing, matched
+                bad.append(s)
+        status = INVALID if bad else (MISSING if missing else OK)
+        return status, missing, matched, bad
 
     def discard(self, first: int, last: int) -> None:
         """Sonuçlanan GOP'un özetlerini bellekten sil."""

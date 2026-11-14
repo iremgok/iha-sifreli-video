@@ -33,3 +33,26 @@ def reorder(packets: list[bytes], window: int = 4, seed: int = 0) -> list[bytes]
         rng.shuffle(chunk)
         out[i:i + window] = chunk
     return out
+
+
+def drop_signatures(packets: list[bytes]) -> list[bytes]:
+    """Yalnız GOP imza paketlerini siler (başlıktaki FLAG_SIG açık metin olarak görünür).
+    Hedef: kareler AEAD'den geçmeye devam etsin ama inkâr edilemezlik kaybolsun."""
+    from uavsec.transport.packet import FLAG_SIG
+    return [p for p in packets if not p[3] & FLAG_SIG]
+
+
+def forge_insider(packets: list[bytes], keys, alg: str = "aes-gcm", index: int = 7,
+                  payload: bytes | None = None) -> list[bytes]:
+    """İçeriden saldırgan (oturum anahtarını bilen, ör. ele geçirilmiş YKİ): index'teki video
+    karesini AYNI seq ile, geçerli AEAD etiketli sahte içerikle değiştirir.
+    AEAD bunu yakalayamaz; yalnız İHA'nın Ed25519 GOP imzası yakalar."""
+    from uavsec.crypto.aead import FrameCipher
+    from uavsec.transport.packet import FLAG_SIG, Header
+    video = [i for i, p in enumerate(packets) if not p[3] & FLAG_SIG]
+    i = video[min(index, len(video) - 1)]
+    h = Header.unpack(packets[i])
+    fake = payload if payload is not None else b"SAHTE KARE " * 200
+    out = list(packets)
+    out[i] = FrameCipher(keys, alg).seal(h.seq, h.ts_us, h.flags, fake)
+    return out

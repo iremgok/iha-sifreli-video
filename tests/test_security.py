@@ -30,11 +30,20 @@ def test_mitm_handshake_rejected():
         derive_session(hd, hm.eph_public, hm.signature, g.public_key(), "drone")
 
 
-@pytest.mark.parametrize("alg", ["aes-gcm", "chacha20"])
+@pytest.mark.parametrize("alg", ["aes-gcm", "aes-128-gcm", "aes-256-gcm", "chacha20"])
 def test_roundtrip(session, alg):
     _, _, kd, kg = session
     pkt = FrameCipher(kd, alg).seal(0, 123, FLAG_VIDEO, b"frame")
     assert FrameCipher(kg, alg).open(pkt)[1] == b"frame"
+
+
+def test_algorithms_not_interchangeable(session):
+    """AES-128 ile mühürlenen paket AES-256 veya ChaCha20 ile açılamaz (farklı anahtar/algoritma)."""
+    _, _, kd, kg = session
+    pkt = FrameCipher(kd, "aes-128-gcm").seal(0, 1, FLAG_VIDEO, b"frame")
+    for other in ("aes-256-gcm", "chacha20"):
+        with pytest.raises(InvalidTag):
+            FrameCipher(kg, other).open(pkt)
 
 
 def test_bitflip_detected(session):

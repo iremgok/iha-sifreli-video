@@ -26,11 +26,14 @@ def main():
     ap.add_argument("--show", action="store_true", help="pencerede göster (q: çıkış)")
     ap.add_argument("--save", default=None)
     ap.add_argument("--idle", type=float, default=5.0, help="bu kadar saniye veri gelmezse dur")
+    ap.add_argument("--delivery", default="immediate", choices=["immediate", "verified"],
+                    help="verified: yalnız Ed25519 imzası doğrulanmış kareleri göster (adli mod, ≈1 sn gecikme)")
     a = ap.parse_args()
 
     k = Path(a.keys)
-    r = UdpReceiver(load_private(k / "gcs.key"), load_public(k / "drone.pub"), a.port, a.host, a.alg)
-    print(f"{a.host}:{r.port} dinleniyor, İHA bekleniyor ...")
+    r = UdpReceiver(load_private(k / "gcs.key"), load_public(k / "drone.pub"), a.port, a.host, a.alg,
+                    delivery=a.delivery)
+    print(f"{a.host}:{r.port} dinleniyor ({a.delivery} teslim), İHA bekleniyor ...")
     keys = r.handshake()
     print(f"Oturum kuruldu: {keys.session_id.hex()}  İHA={r.peer[0]}:{r.peer[1]}")
 
@@ -69,6 +72,10 @@ def main():
     print(f"reddedilen        : AEAD={s.rejected_tag} replay={s.rejected_replay} format={s.rejected_format}")
     print(f"GOP imzası        : tam={s.gop_ok} kısmi={s.gop_partial} GEÇERSİZ={s.gop_fail}")
     print(f"imzayla doğrulanan: {s.frames_signed}/{s.frames_ok} kare")
+    print(f"imza alarmı       : {s.sig_alarms} (imzasız kalan kare: {s.frames_unsigned})")
+    print(f"sahte kare        : {s.frames_forged}")
+    if a.delivery == "verified":
+        print(f"teslim edilen     : {s.frames_released} (tutulan: {s.frames_withheld})")
     print(f"oturum BYE ile mi : {'evet' if r.rx.closed else 'hayır (zaman aşımı)'}")
     if lat:
         p95 = sorted(lat)[int(len(lat) * 0.95) - 1]

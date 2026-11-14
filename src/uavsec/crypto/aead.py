@@ -56,10 +56,22 @@ def _put(body: bytearray, regions: Regions, filler: bytes) -> None:
         pos += ln
 
 
+ALGORITHMS = {  # ad: anahtar uzunluğu (bit)
+    "aes-gcm": 256,        # geriye uyumlu ad = AES-256-GCM
+    "aes-256-gcm": 256,
+    "aes-128-gcm": 128,
+    "chacha20": 256,       # ChaCha20-Poly1305
+}
+
+
 class FrameCipher:
     def __init__(self, keys: SessionKeys, alg: str = "aes-gcm"):
-        if alg == "aes-gcm":
+        """aes-128-gcm: HKDF çıktısının ilk 16 baytı kullanılır. HKDF çıktısının her bitinin
+        bağımsız ve düzgün dağılımlı olması sayesinde bu kesme güvenlidir."""
+        if alg in ("aes-gcm", "aes-256-gcm"):
             self._aead = AESGCM(keys.enc_key)
+        elif alg == "aes-128-gcm":
+            self._aead = AESGCM(keys.enc_key[:16])
         elif alg == "chacha20":
             self._aead = ChaCha20Poly1305(keys.enc_key)
         else:

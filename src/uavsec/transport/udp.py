@@ -200,10 +200,13 @@ class UdpReceiver:
     """Yer Kontrol İstasyonu tarafı."""
 
     def __init__(self, identity, drone_identity_pub, port: int = 5600,
-                 host: str = "0.0.0.0", alg: str = "aes-gcm"):
+                 host: str = "0.0.0.0", alg: str = "aes-gcm", delivery: str = "immediate"):
+        """delivery: "immediate" (canlı, düşük gecikme) veya "verified" (adli: yalnız imzası
+        doğrulanmış kareler, ≈1 GOP ek gecikme). Bkz. pipeline.Receiver."""
         self._id = identity
         self._drone_pub = drone_identity_pub
         self._alg = alg
+        self._delivery = delivery
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
         self.sock.bind((host, port))
@@ -216,7 +219,7 @@ class UdpReceiver:
         self.rejected_handshakes = 0
         self.foreign_datagrams = 0
         self.latencies_ms: list[float] = []
-        self.received_seqs: set[int] = set()   # doğrulanarak kabul edilen video kareleri
+        self.received_seqs: set[int] = set()   # uygulamaya teslim edilen video kareleri
 
     def handshake(self, timeout: float = 60.0):
         self.sock.settimeout(0.5)
@@ -238,12 +241,18 @@ class UdpReceiver:
             self._reply = _hs_pack(ROLE_GCS, hello)
             self._peer_eph, self.peer = p[1], src
             self.sock.sendto(self._reply, src)
-            self.rx = Receiver(keys, self._drone_pub, self._alg)
+            self.rx = Receiver(keys, self._drone_pub, self._alg, delivery=self._delivery)
             return keys
         raise TimeoutError("İHA'dan el sıkışma gelmedi")
 
+    def _deliver(self, h, frame):
+        self.received_seqs.add(h.seq)
+        self.latencies_ms.append((time.time_ns() // 1000 - h.ts_us) / 1000)
+        return frame
+
     def frames(self, idle_timeout: float = 5.0):
-        """Doğrulanmış kare baytlarını üretir; BYE veya idle_timeout ile biter."""
+        """Doğrulanmış kare baytlarını üretir; BYE veya idle_timeout ile biter.
+        verified modda yalnızca Ed25519 imzası doğrulanmış kareler (≈1 GOP gecikmeyle) üretilir."""
         last = time.monotonic()
         while not self.rx.closed:
             try:
@@ -268,8 +277,9 @@ class UdpReceiver:
                 continue
             frame = self.rx.receive(pkt)
             if frame is not None:
-                h = self.rx.last_header
-                self.received_seqs.add(h.seq)
-                self.latencies_ms.append((time.time_ns() // 1000 - h.ts_us) / 1000)
-                yield frame
+                yield self._deliver(self.rx.last_header, frame)
+            for h, f in self.rx.pop_ready():
+                yield self._deliver(h, f)
         self.rx.flush()
+        for h, f in self.rx.pop_ready():
+            yield self._deliver(h, f)

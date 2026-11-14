@@ -79,6 +79,7 @@ iha-sifreli-video/
 │   ├── experiments/
 │   │   ├── metrics.py           # entropi, korelasyon, NPCR/UACI, PSNR/SSIM ✅
 │   │   ├── attacks.py           # bitflip, başlık, replay, drop, reorder    ✅
+│   │   ├── crypto_metrics.py    # avalanche, yönlü korelasyon, histogram + χ² ✅
 │   │   ├── leakage.py           # pasif saldırgan: gri I-kare, şifreli NAL'leri atma ✅
 │   │   └── roi.py               # VisDrone etiketlerinden ROI maskesi / MB satırları ✅
 │   └── pipeline.py              # Sender / Receiver                  ✅
@@ -92,7 +93,8 @@ iha-sifreli-video/
 │   ├── selective_encryption.py  # seçici şifreleme: maliyet + sızıntı ✅
 │   ├── roi_encryption.py        # ROI şifreleme: piksel vs slice     ✅
 │   └── prepare_dataset.py       # kare klasörü → MP4                 ✅
-├── tests/                       # 29 test (güvenlik, UDP, codec, koruma, seçici, ROI) ✅
+├── run_experiments.py           # master deney: diziler × codec × algoritma → master_metrics.csv ✅
+├── tests/                       # 52 test (güvenlik, UDP, codec, koruma, seçici, ROI, metrikler, teslim) ✅
 ├── keys/                        # üretilen anahtarlar (git'e eklenmez)
 ├── notebooks/                   # grafikler / analiz
 ├── results/                     # çıktı görseller, CSV
@@ -160,6 +162,112 @@ VisDrone `uav0000086_00000_v`, 640×360, 300 kare:
 | UDP parçası / kare | ≈ 39 | ≈ 16 |
 | Bant genişliği @30 FPS | 12,9 Mbit/s | 5,2 Mbit/s |
 | Kodlama + şifreleme + imza hızı | 270 FPS | 592 FPS |
+
+### Master deney: diziler × codec × algoritma (`run_experiments.py`)
+
+```bash
+python run_experiments.py                                                    # klasördeki tüm diziler
+python run_experiments.py --sequences uav0000086,uav0000117,uav0000339 --frames 200
+python run_experiments.py --algs aes-128-gcm,aes-256-gcm,chacha20 --codecs h264
+```
+
+`data/raw/VisDrone2019-VID-val/sequences` altındaki dizileri otomatik bulur (en az 3 dizi gerekir;
+bulunamayan isimler için uyarı verip mevcut olanları listeler). Her dizinin karelerini bir kez kodlar,
+sonra her algoritmayla kare kare şifreler ve çözer. Çıktılar:
+`results/master_metrics.csv` (her dizi × codec × algoritma için bir satır) ve
+`results/master_metrics_meta.json` (CPU, Python, OpenSSL sürümü, parametreler).
+
+| Sütun | Anlamı |
+|---|---|
+| `enc_ms_mean` / `dec_ms_mean` | Kare başına ortalama şifreleme / çözme süresi (her kare için 5 tekrarın medyanı) |
+| `enc_throughput_mbs` | Kodlanmış kare baytı / toplam şifreleme süresi (MB = 10⁶ bayt) |
+| `overhead_crypto_pct` | Paket başlığı (32 B) + AEAD etiketi (16 B), kare boyutuna oranla |
+| `overhead_net_pct` | Kripto ek yük + datagram başına parça başlığı (14 B) + IPv4/UDP başlığı (28 B) |
+| `verified` | Çözülen her kare orijinaliyle birebir aynı mı |
+
+VisDrone val setinin 7 dizisinin ortalaması (640×360, dizi başına 150 kare, Intel, OpenSSL 4.0.2, AES-NI):
+
+| Codec | Algoritma | Kare | Şifreleme | Çözme | Şifreleme throughput | Kripto ek yük | Ağ dahil ek yük |
+|---|---|---|---|---|---|---|---|
+| JPEG | AES-128-GCM | 51,4 KB | 0,015 ms | 0,011 ms | 4292 MB/sn | %0,10 | %3,17 |
+| JPEG | ChaCha20-Poly1305 | 51,4 KB | 0,024 ms | 0,020 ms | 2343 MB/sn | %0,10 | %3,17 |
+| H.264 | AES-128-GCM | 22,2 KB | 0,007 ms | 0,008 ms | 3325 MB/sn | %0,24 | %3,37 |
+| H.264 | ChaCha20-Poly1305 | 22,2 KB | 0,011 ms | 0,012 ms | 2006 MB/sn | %0,24 | %3,37 |
+
+Yorumlar:
+- **AES-NI olan işlemcide AES-128-GCM, ChaCha20'den ≈1,7–1,8 kat hızlı.** ChaCha20 donanım AES desteği
+  olmayan işlemciler (ör. bazı ARM uçuş bilgisayarları) için tasarlandı; orada sıralama tersine dönebilir.
+  Bu projede ölçülmedi.
+- **İki algoritma da darboğaz değil.** 30 FPS'te kare başına 33 ms bütçe var, şifreleme 0,01 ms sürüyor
+  (bütçenin ≈ %0,03'ü). Asıl maliyet video kodlamada.
+- **H.264'te MB/sn daha düşük çıkıyor**, çünkü kareler küçük ve her çağrının sabit Python maliyeti öne çıkıyor.
+  Algoritma yavaşladığı için değil.
+- **Kripto ek yükü kare başına sabit 48 bayt.** Bu yüzden küçük H.264 karelerinde oransal olarak daha büyük
+  (%0,24'e karşı %0,10), ama yine de ihmal edilebilir. Asıl ağ ek yükü IP/UDP başlıklarından geliyor (≈ %3).
+- AES-128 ve AES-256 aynı HKDF oturum anahtarından türetiliyor (AES-128 için ilk 16 bayt). İkisi de karşılaştırılabilir:
+  `--algs aes-128-gcm,aes-256-gcm,chacha20`.
+
+### Gelişmiş kriptografik analiz (`experiments/crypto_metrics.py`)
+
+```bash
+python src/uavsec/experiments/crypto_metrics.py --video data/processed/sample.mp4 --frame 45
+```
+
+Modül üç analiz sunar; fonksiyonlar kendi kodunuzda da kullanılabilir:
+
+| Fonksiyon | Ne yapar |
+|---|---|
+| `key_avalanche(encrypt, veri, anahtar, trials)` | Anahtarın tek biti çevrilince şifreli çıktının yüzde kaç biti değişir (ideal ≈ %50) |
+| `plaintext_avalanche(...)` | Aynı ölçüm, düz metnin tek biti için |
+| `directional_correlation(orijinal, şifreli)` | Yatay, dikey ve çapraz komşu piksel korelasyonu, karşılaştırmalı sözlük olarak; `correlation_report()` tablo metni üretir |
+| `plot_histograms(orijinal, şifreli, out)` | Görüntüler ve RGB histogramları yan yana; ki-kare düzgünlük testi ve entropi ile birlikte |
+
+Hazır şifreleyiciler: `aes_ctr_image`, `aes_gcm_bytes` (16 B anahtar → AES-128, 32 B → AES-256),
+`chacha20_bytes`, `chaotic_image`. Çıktılar: `results/histogram.png`, `results/histogram_kaotik.png`,
+`results/crypto_metrics.json`.
+
+VisDrone `uav0000086`, kare 45, 640×360:
+
+**1) Avalanche etkisi** (32 rastgele anahtar biti; kaotik yöntemde 16 bit, 160×90 kare):
+
+| Şifreleyici | Anahtar biti → çıktı değişimi | std | min–maks | Geçersiz anahtar | Düz metin biti → çıktı |
+|---|---|---|---|---|---|
+| AES-256-CTR (piksel) | **%50,01** | 0,03 | 49,95–50,07 | 0/32 | %0,0000 (1 bit) |
+| AES-128-GCM (JPEG) | **%49,97** | 0,07 | 49,77–50,15 | 0/32 | %0,015 (yalnız etiket) |
+| AES-256-GCM (JPEG) | **%50,00** | 0,06 | 49,90–50,11 | 0/32 | %0,015 |
+| ChaCha20-Poly1305 (JPEG) | **%49,98** | 0,08 | 49,80–50,13 | 0/32 | %0,016 |
+| Kaotik lojistik harita | %46,16 | **13,3** | **0,00**–50,11 | **3/16** | %0,0003 |
+
+**2) Komşu piksel korelasyonu** (gri ton, tüm piksel çiftleri):
+
+| Yön | Orijinal | AES-256-CTR | Kaotik |
+|---|---|---|---|
+| Yatay | 0,888 | −0,003 | −0,005 |
+| Dikey | 0,836 | −0,001 | 0,001 |
+| Çapraz | 0,788 | 0,002 | 0,004 |
+
+**3) Histogram** (χ² < 293,25 ise düzgün dağılımdan ayırt edilemez; 255 sd, α = 0,05):
+
+| | Entropi (ort.) | χ² (B / G / R) |
+|---|---|---|
+| Orijinal | 7,12 bit | 275 917 / 649 334 / 300 141 (düzgün değil) |
+| AES-256-CTR | 7,9993 bit | 241 / 237 / 230 (üçü de düzgün) |
+| Kaotik | 7,9992 bit | **303** / 214 / 276 (B kanalı sınırı aşıyor) |
+
+Yorumlar (raporun tartışma bölümü):
+- **Standart algoritmalar ideal avalanche gösteriyor.** AES ve ChaCha20'de anahtarın her biti çıktının ≈%50'sini
+  değiştiriyor ve sapma çok küçük (std < 0,1).
+- **Kaotik şifrelemede eşdeğer anahtarlar var (ölçülmüş bulgu).** x0'ın sondan ikinci mantis biti
+  çevrildiğinde şifreli çıktı **hiç değişmiyor** (%0). Sebebi kayan nokta yuvarlaması: iki farklı x0 değeri ilk
+  iterasyonda aynı double sayıya düşüyor. Ayrıca 16 denemenin 3'ünde üs bitleri x0'ı veya r'yi geçerli aralığın
+  dışına itiyor. Sonuç: 128 bitlik "anahtar"ın etkin uzayı çok daha küçük. Bu, kaotik şifrelemenin
+  standart sayılmamasının somut bir kanıtı.
+- **Düz metin hassasiyeti ≈ 0 bir zayıflık değil.** AES-CTR, GCM ve ChaCha20 akış şifreleri; düz metnin 1 biti
+  şifreli metnin yalnız 1 bitini değiştirir. GCM ve Poly1305'te etiket ≈%50 değişir, bu yüzden değişiklik tespit
+  edilir. Güvenlik, her karede benzersiz nonce kullanılmasıyla sağlanıyor. Görüntü şifreleme literatüründeki
+  "NPCR ≈ %99,6 olmalı" ölçütü bu tür modern şifreler için uygun bir ölçüt değil.
+- **Kaotik yöntemde B kanalının χ² testinde başarısız olması tek başına kesin bir kanıt değil.** α = 0,05 düzeyinde
+  20 testten biri tesadüfen başarısız olabilir. Raporda kesin konuşmadan önce birden fazla karede tekrarlanmalı.
 
 ### Deney: kayıp oranı taraması
 
@@ -310,6 +418,27 @@ El sıkışma:  İHA ── HS(rol=0, eph_pub, Sign_drone(eph_pub)) ──▶ YK
 Veri:        AEAD paketi (≤ ~50 KB) → 1386 baytlık FR parçaları → UDP
 Kapanış:     AEAD ile mühürlenmiş BYE (sahte "kapat" mesajı kabul edilmez)
 ```
+
+### Teslim modları: canlı ve adli (`--delivery`)
+
+```bash
+python scripts/udp_receiver.py --port 5600 --delivery verified --save results/delil.mp4
+python scripts/demo.py --video data/processed/sample.mp4 --codec h264 --attack forge --delivery verified
+python scripts/demo.py --video data/processed/sample.mp4 --codec h264 --attack dropsig
+```
+
+| Mod | Davranış | Gecikme (UDP, 30 FPS, GOP 30) |
+|---|---|---|
+| `immediate` (varsayılan) | AEAD'den geçen kare hemen gösterilir. İçeriden sahte kare GOP imzası gelince sıra numarasıyla **tespit** edilir | ort. 0,96 ms |
+| `verified` (adli) | Kareler tamponlanır, yalnızca İHA'nın Ed25519 imzası doğrulanınca teslim edilir. Sahte veya imzasız kare **hiç gösterilmez** | ort. 499 ms, p95 935 ms (≈ 1 GOP) |
+
+Her iki modda da imza paketleri gelmezse **olay bazlı imza alarmı** verilir (`[alarm]` satırı, `stats.sig_alarms`).
+Yeni saldırılar: `--attack forge` (oturum anahtarını bilen içeriden sahte kare) ve `--attack dropsig` (imza paketlerini silme).
+`verified` modu kayıplı kanalda `--protect key` ile kullanın; imza paketi kaybolan GOP'un kareleri teslim edilmez.
+
+**Güvenlik analizi:** Saldırı matrisi (her satır testlerle ve canlı çalıştırmayla doğrulandı), kapatılan açıklar,
+bilinen sınırlamalar ve doğrulanmış kaynakça için bkz. [docs/rapor/guvenlik_analizi.md](docs/rapor/guvenlik_analizi.md).
+Canlı demo adımları: [demo_runbook.md](demo_runbook.md).
 
 ## 7. Roadmap (≈10 hafta)
 
