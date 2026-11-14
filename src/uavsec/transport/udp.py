@@ -1,0 +1,230 @@
+"""UDP taşıma katmanı: el sıkışma, parçalama/birleştirme, gönderici ve alıcı.
+
+Datagram türleri (ilk 2 bayt):
+  HS  el sıkışma : magic(2) rol(1) eph_pub(32) imza(64)
+  FR  parça      : magic(2) msg_id(8) idx(2) count(2) + parça verisi
+
+Tasarım kararı — "önce mühürle, sonra parçala":
+  Kare tek bir AEAD paketi olarak şifrelenir, sonra ~1400 baytlık parçalara bölünür.
+  Parça başlıkları korumasızdır ama önemi yoktur: değiştirilmiş/sahte bir parça,
+  birleştirilen paketin AEAD doğrulamasını bozar ve kare reddedilir.
+  Bedeli: tek parça kaybı = tüm kare kaybı (raporda tartışın; alternatif: parça başına AEAD / FEC).
+"""
+import random
+import socket
+import struct
+import time
+
+from cryptography.exceptions import InvalidSignature
+
+from uavsec.crypto.keys import derive_session, make_hello
+from uavsec.pipeline import Receiver, Sender
+
+FRAG = struct.Struct("!2sQHH")
+HS = struct.Struct("!2sB32s64s")
+FRAG_MAGIC, HS_MAGIC = b"FR", b"HS"
+ROLE_DRONE, ROLE_GCS = 0, 1
+MAX_DGRAM = 1400                      # Ethernet MTU (1500) - IP/UDP başlıkları için pay
+CHUNK = MAX_DGRAM - FRAG.size
+
+
+def fragment(msg_id: int, packet: bytes) -> list[bytes]:
+    chunks = [packet[i:i + CHUNK] for i in range(0, len(packet), CHUNK)]
+    if len(chunks) > 0xFFFF:
+        raise ValueError("paket çok büyük")
+    n = len(chunks)
+    return [FRAG.pack(FRAG_MAGIC, msg_id, i, n) + c for i, c in enumerate(chunks)]
+
+
+class Reassembler:
+    """Parçaları birleştirir. Bellek sınırlı (max_pending) ve zaman aşımlı (DoS'a karşı)."""
+
+    def __init__(self, timeout: float = 1.0, max_pending: int = 64):
+        self.timeout = timeout
+        self.max_pending = max_pending
+        self._buf: dict[int, tuple[int, dict[int, bytes], float]] = {}
+        self.completed = 0
+        self.expired = 0
+
+    def feed(self, dgram: bytes) -> bytes | None:
+        if len(dgram) < FRAG.size:
+            return None
+        magic, mid, idx, n = FRAG.unpack_from(dgram)
+        if magic != FRAG_MAGIC or n == 0 or idx >= n:
+            return None
+        chunk = dgram[FRAG.size:]
+        if n == 1:
+            self.completed += 1
+            return chunk
+        now = time.monotonic()
+        self._gc(now)
+        entry = self._buf.get(mid)
+        if entry is None:
+            if len(self._buf) >= self.max_pending:
+                oldest = min(self._buf, key=lambda k: self._buf[k][2])
+                del self._buf[oldest]
+                self.expired += 1
+            entry = (n, {}, now)
+            self._buf[mid] = entry
+        if entry[0] != n:
+            return None
+        entry[1][idx] = chunk
+        if len(entry[1]) < n:
+            return None
+        del self._buf[mid]
+        self.completed += 1
+        return b"".join(entry[1][i] for i in range(n))
+
+    def _gc(self, now: float) -> None:
+        old = [k for k, (_, _, t) in self._buf.items() if now - t > self.timeout]
+        for k in old:
+            del self._buf[k]
+        self.expired += len(old)
+
+
+def _hs_pack(role: int, hello) -> bytes:
+    return HS.pack(HS_MAGIC, role, hello.eph_public, hello.signature)
+
+
+def _hs_unpack(data: bytes):
+    if len(data) != HS.size:
+        return None
+    magic, role, pub, sig = HS.unpack(data)
+    return (role, pub, sig) if magic == HS_MAGIC else None
+
+
+class UdpSender:
+    """İHA tarafı."""
+
+    def __init__(self, addr, identity, gcs_identity_pub, alg="aes-gcm", gop_size=30,
+                 loss: float = 0.0, seed: int | None = None):
+        self.addr = addr
+        self._id = identity
+        self._gcs_pub = gcs_identity_pub
+        self._alg = alg
+        self._gop = gop_size
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+        self.loss = loss                       # kayıplı kanal benzetimi (yalnız video parçaları)
+        self._rng = random.Random(seed)
+        self._mid = 0
+        self.tx: Sender | None = None
+        self.datagrams = 0
+        self.dropped = 0
+        self.bytes_sent = 0
+
+    def handshake(self, retries: int = 20, interval: float = 0.5):
+        hello = make_hello(self._id)           # tekrar denemelerinde AYNI hello kullanılır
+        msg = _hs_pack(ROLE_DRONE, hello)
+        self.sock.settimeout(interval)
+        for _ in range(retries):
+            self.sock.sendto(msg, self.addr)
+            try:
+                data, _ = self.sock.recvfrom(2048)
+            except (TimeoutError, ConnectionResetError):   # Windows: ICMP port unreachable
+                continue
+            p = _hs_unpack(data)
+            if p is None or p[0] != ROLE_GCS:
+                continue
+            keys = derive_session(hello, p[1], p[2], self._gcs_pub, "drone")  # MITM -> InvalidSignature
+            self.tx = Sender(keys, self._id, self._alg, self._gop)
+            return keys
+        raise TimeoutError("yer istasyonu yanıt vermedi")
+
+    def _send(self, dgram: bytes) -> None:
+        self.sock.sendto(dgram, self.addr)
+        self.bytes_sent += len(dgram)
+
+    def send_frame(self, frame_bytes: bytes) -> None:
+        for pkt in self.tx.send_frame(frame_bytes):
+            for d in fragment(self._mid, pkt):
+                self.datagrams += 1
+                if self.loss and self._rng.random() < self.loss:
+                    self.dropped += 1
+                    continue
+                self._send(d)
+            self._mid += 1
+
+    def close(self) -> None:
+        for _ in range(3):                     # BYE kaybolmasın diye 3 kez (her biri yeni seq)
+            for d in fragment(self._mid, self.tx.bye()):
+                self._send(d)
+            self._mid += 1
+        self.sock.close()
+
+
+class UdpReceiver:
+    """Yer Kontrol İstasyonu tarafı."""
+
+    def __init__(self, identity, drone_identity_pub, port: int = 5600,
+                 host: str = "0.0.0.0", alg: str = "aes-gcm"):
+        self._id = identity
+        self._drone_pub = drone_identity_pub
+        self._alg = alg
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+        self.sock.bind((host, port))
+        self.port = self.sock.getsockname()[1]
+        self.reasm = Reassembler()
+        self.rx: Receiver | None = None
+        self.peer = None
+        self._reply = None
+        self._peer_eph = None
+        self.rejected_handshakes = 0
+        self.foreign_datagrams = 0
+        self.latencies_ms: list[float] = []
+
+    def handshake(self, timeout: float = 60.0):
+        self.sock.settimeout(0.5)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data, src = self.sock.recvfrom(65535)
+            except (TimeoutError, ConnectionResetError):
+                continue
+            p = _hs_unpack(data)
+            if p is None or p[0] != ROLE_DRONE:
+                continue
+            hello = make_hello(self._id)
+            try:
+                keys = derive_session(hello, p[1], p[2], self._drone_pub, "gcs")
+            except InvalidSignature:
+                self.rejected_handshakes += 1          # sahte İHA
+                continue
+            self._reply = _hs_pack(ROLE_GCS, hello)
+            self._peer_eph, self.peer = p[1], src
+            self.sock.sendto(self._reply, src)
+            self.rx = Receiver(keys, self._drone_pub, self._alg)
+            return keys
+        raise TimeoutError("İHA'dan el sıkışma gelmedi")
+
+    def frames(self, idle_timeout: float = 5.0):
+        """Doğrulanmış kare baytlarını üretir; BYE veya idle_timeout ile biter."""
+        last = time.monotonic()
+        while not self.rx.closed:
+            try:
+                data, src = self.sock.recvfrom(65535)
+            except TimeoutError:
+                if time.monotonic() - last > idle_timeout:
+                    break
+                continue
+            except ConnectionResetError:
+                continue
+            if src != self.peer:                     # kolaylık filtresi; asıl güvenlik AEAD'de
+                self.foreign_datagrams += 1
+                continue
+            last = time.monotonic()
+            if data[:2] == HS_MAGIC:                 # yanıtımız kaybolduysa İHA tekrar dener
+                p = _hs_unpack(data)
+                if p and p[1] == self._peer_eph:
+                    self.sock.sendto(self._reply, src)
+                continue
+            pkt = self.reasm.feed(data)
+            if pkt is None:
+                continue
+            frame = self.rx.receive(pkt)
+            if frame is not None:
+                h = self.rx.last_header
+                self.latencies_ms.append((time.time_ns() // 1000 - h.ts_us) / 1000)
+                yield frame
+        self.rx.flush()
