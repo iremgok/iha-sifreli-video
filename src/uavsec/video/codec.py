@@ -36,7 +36,10 @@ class H264Encoder:
     name = "h264"
 
     def __init__(self, width: int = 640, height: int = 360, fps: int = 30, gop: int = 30,
-                 crf: int = 23, preset: str = "ultrafast", **_):
+                 crf: int = 23, preset: str = "ultrafast", slice_mbs: int | None = None, **_):
+        """slice_mbs: slice başına en fazla makroblok. width/16 verilirse her MB satırı (16 piksel)
+        ayrı bir slice olur => ROI şifreleme satır hassasiyetinde yapılabilir (ölçülen maliyet ≈ %1).
+        Not: PyAV'da 'slices' seçeneği yok sayılıyor; x264-params ile verilmeli."""
         import av
         self._av = av
         self._ctx = av.CodecContext.create("libx264", "w")
@@ -47,6 +50,8 @@ class H264Encoder:
             "preset": preset, "tune": "zerolatency", "crf": str(crf),
             "g": str(gop), "keyint_min": str(gop), "sc_threshold": "0", "bf": "0",
         }
+        if slice_mbs:
+            self._ctx.options = {**self._ctx.options, "x264-params": f"slice-max-mbs={slice_mbs}"}
         self._pts = 0
 
     def _packets(self, frame) -> list[tuple[bytes, bool]]:

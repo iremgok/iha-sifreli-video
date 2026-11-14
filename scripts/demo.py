@@ -29,6 +29,8 @@ def main():
     ap.add_argument("--codec", default="jpeg", choices=["jpeg", "h264"])
     ap.add_argument("--crf", type=int, default=23, help="H.264 kalite (düşük = daha iyi/büyük)")
     ap.add_argument("--alg", default="aes-gcm", choices=["aes-gcm", "chacha20"])
+    ap.add_argument("--encrypt", default="all", choices=["all", "key", "slicehdr", "none"],
+                    help="seçici şifreleme politikası (her durumda tamamı doğrulanır)")
     ap.add_argument("--gop", type=int, default=30)
     ap.add_argument("--attack", default="none",
                     choices=["none", "bitflip", "header", "replay", "drop", "reorder", "all"])
@@ -46,7 +48,7 @@ def main():
 
     # 3) İHA tarafı: kodla + şifrele + imzala
     enc = make_encoder(a.codec, gop=a.gop, crf=a.crf)
-    tx = Sender(k_drone, drone_id, a.alg, a.gop)
+    tx = Sender(k_drone, drone_id, a.alg, a.gop, a.encrypt)
     channel, raw_bytes, n = [], 0, 0
     t0 = time.perf_counter()
     for img in frames(a.video, limit=a.frames):

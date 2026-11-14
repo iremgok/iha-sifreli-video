@@ -11,6 +11,7 @@ from cryptography.exceptions import InvalidTag
 from uavsec.auth.replay import ReplayWindow
 from uavsec.auth.signer import MISSING, OK, GopSigner, GopVerifier, signed_range
 from uavsec.crypto.aead import FrameCipher
+from uavsec.crypto.selective import POLICIES, regions_for
 from uavsec.transport.packet import FLAG_BYE, FLAG_KEYFRAME, FLAG_SIG, FLAG_VIDEO, Header
 
 # İmza paketi, kapsadığı karelerden önce gelirse bu kadar seq boyunca bekletilir.
@@ -18,9 +19,15 @@ SIG_GRACE = 64
 
 
 class Sender:
-    def __init__(self, keys, identity, alg="aes-gcm", gop_size=30):
+    """encrypt: seçici şifreleme politikası (crypto/selective.py: all | key | slicehdr | none).
+    Politika ne olursa olsun her bayt AEAD ile doğrulanır ve GOP imzasına girer."""
+
+    def __init__(self, keys, identity, alg="aes-gcm", gop_size=30, encrypt="all"):
+        if encrypt not in POLICIES:
+            raise ValueError(encrypt)
         self.cipher = FrameCipher(keys, alg)
         self.signer = GopSigner(identity, gop_size)
+        self.encrypt = encrypt
         self.seq = 0
 
     def _next(self) -> int:
@@ -28,12 +35,17 @@ class Sender:
         self.seq += 1
         return s
 
-    def send_frame(self, frame_bytes: bytes, keyframe: bool = False) -> list[bytes]:
-        """keyframe bayrağı başlıkta taşınır; başlık AAD olduğu için o da doğrulanır."""
+    def send_frame(self, frame_bytes: bytes, keyframe: bool = False,
+                   regions: list[tuple[int, int]] | None | str = "policy") -> list[bytes]:
+        """keyframe bayrağı başlıkta taşınır; başlık AAD olduğu için o da doğrulanır.
+        regions: "policy" => self.encrypt politikası; aksi halde bu kare için açık bölge listesi
+        (ör. selective.roi_slice_regions ile ROI şifreleme) ya da None (tamamı)."""
         ts = time.time_ns() // 1000
         seq = self._next()
         flags = FLAG_VIDEO | (FLAG_KEYFRAME if keyframe else 0)
-        pkt = self.cipher.seal(seq, ts, flags, frame_bytes)
+        if isinstance(regions, str):
+            regions = regions_for(self.encrypt, frame_bytes, keyframe)
+        pkt = self.cipher.seal(seq, ts, flags, frame_bytes, regions)
         out = [pkt]
         sig = self.signer.add(seq, pkt)
         if sig is not None:

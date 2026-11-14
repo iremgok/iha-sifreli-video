@@ -18,6 +18,16 @@ def ctr_full(img: np.ndarray, key: bytes, seq: int) -> np.ndarray:
     return img ^ ks
 
 
+def ctr_mask(img: np.ndarray, key: bytes, seq: int, mask: np.ndarray) -> np.ndarray:
+    """mask (H×W bool) içindeki pikselleri AES-CTR ile şifreler/çözer (XOR, simetrik).
+    DİKKAT: Sonuç kayıplı kodlayıcıdan (JPEG/H.264) geçerse şifreli metin bozulur ve yetkili
+    alıcı da orijinali geri alamaz; ayrıca gürültü sıkıştırılamadığı için bit hızı artar."""
+    ks = _keystream(key, seq, img.size).reshape(img.shape)
+    out = img.copy()
+    out[mask] ^= ks[mask]
+    return out
+
+
 def ctr_roi(img: np.ndarray, key: bytes, seq: int, roi: tuple[int, int, int, int]) -> np.ndarray:
     """roi = (x, y, w, h). Sadece hassas bölge (ör. hedef, plaka, tesis) şifrelenir."""
     x, y, w, h = roi

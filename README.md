@@ -64,7 +64,8 @@ iha-sifreli-video/
 ├── src/uavsec/
 │   ├── crypto/
 │   │   ├── keys.py              # Ed25519 kimlik, X25519 ECDH, HKDF  ✅
-│   │   ├── aead.py              # kare başına AES-GCM / ChaCha20     ✅
+│   │   ├── aead.py              # kare başına AES-GCM / ChaCha20, tam + seçici mod ✅
+│   │   ├── selective.py         # seçici şifreleme politikaları (all/key/slicehdr/none) ✅
 │   │   ├── perceptual.py        # AES-CTR tam kare / ROI şifreleme   ✅
 │   │   └── chaotic.py           # lojistik harita (karşılaştırma)    ✅
 │   ├── auth/
@@ -77,7 +78,9 @@ iha-sifreli-video/
 │   ├── video/codec.py           # JPEG / H.264 kodlayıcı, otomatik çözücü ✅
 │   ├── experiments/
 │   │   ├── metrics.py           # entropi, korelasyon, NPCR/UACI, PSNR/SSIM ✅
-│   │   └── attacks.py           # bitflip, başlık, replay, drop, reorder    ✅
+│   │   ├── attacks.py           # bitflip, başlık, replay, drop, reorder    ✅
+│   │   ├── leakage.py           # pasif saldırgan: gri I-kare, şifreli NAL'leri atma ✅
+│   │   └── roi.py               # VisDrone etiketlerinden ROI maskesi / MB satırları ✅
 │   └── pipeline.py              # Sender / Receiver                  ✅
 ├── scripts/
 │   ├── demo.py                  # uçtan uca demo + saldırılar        ✅
@@ -85,8 +88,11 @@ iha-sifreli-video/
 │   ├── udp_sender.py            # İHA: şifrele + gönder              ✅
 │   ├── udp_receiver.py          # YKİ: doğrula + çöz + göster        ✅
 │   ├── analyze_image_crypto.py  # AES vs kaotik görüntü analizi      ✅
+│   ├── loss_sweep.py            # kayıp × codec × koruma deneyi      ✅
+│   ├── selective_encryption.py  # seçici şifreleme: maliyet + sızıntı ✅
+│   ├── roi_encryption.py        # ROI şifreleme: piksel vs slice     ✅
 │   └── prepare_dataset.py       # kare klasörü → MP4                 ✅
-├── tests/                       # 19 test (güvenlik, UDP, codec, koruma) ✅
+├── tests/                       # 29 test (güvenlik, UDP, codec, koruma, seçici, ROI) ✅
 ├── keys/                        # üretilen anahtarlar (git'e eklenmez)
 ├── notebooks/                   # grafikler / analiz
 ├── results/                     # çıktı görseller, CSV
@@ -201,6 +207,102 @@ Yorumlar (raporun tartışma bölümü):
   %10 kayba kadar alınan karelerin ≥%98'ini imzayla doğruluyor.
 - **Hiçbir koşuda (96 koşu) AEAD reddi veya geçersiz imza oluşmadı.** Kayıp, sahte bir karenin kabul edilmesine yol açmıyor.
 
+### Deney: seçici şifreleme
+
+```bash
+python scripts/selective_encryption.py --video data/processed/sample.mp4
+python scripts/udp_sender.py --video data/processed/sample.mp4 --codec h264 --encrypt slicehdr
+```
+
+Soru: H.264'te karenin yalnızca bir kısmını şifrelemek yeterli mi? Bütün politikalarda **her bayt yine
+AEAD ile doğrulanır** (seçici mod: şifreli bölgeler yerinde, açık baytlar AAD'de) ve GOP imzasına girer.
+Yani politika yalnızca gizliliğin kapsamını değiştirir.
+
+Saldırgan modeli (`experiments/leakage.py`): Anahtarı olmayan pasif dinleyici. Şifreli I-kare yerine aynı
+ayarlarla kendi ürettiği gri bir I-kareyi koyar ve açık kalan kısımları standart bir H.264 çözücüyle çözer.
+
+VisDrone, 640×360, H.264 CRF=23, 300 kare, AES-256-GCM:
+
+| Politika | Şifrelenen bayt | Mühürle + aç | Saldırgan SSIM | Saldırgan kenar korelasyonu |
+|---|---|---|---|---|
+| `all` (tümü) | %100 | 18 µs/kare | 0,42 (= gri taban) | 0,00 |
+| `key` (yalnız I-kare) | %10 | 25 µs/kare | 0,57 | **0,62** |
+| `slicehdr` (slice başına ilk 32 B) | **%0,7** | 44 µs/kare | 0,42 | **0,00** |
+| `none` (yalnız doğrulama) | %0 | 32 µs/kare | 0,96 | 0,99 |
+
+(Süreler ölçümden ölçüme ±%50 oynuyor; değişmeyen sonuç şu: tam şifreleme her zaman en hızlısı.)
+
+Görsel karşılaştırma `results/selective_leak.png` dosyasında. Yalnız I-kare şifrelendiğinde saldırgan
+oyuncuları, saha çizgilerini ve pankart yazısını okunur şekilde görüyor.
+
+Yorumlar (raporun tartışma bölümü):
+- **"Yalnız I-kareyi şifrele" yaklaşımı güvensiz.** Literatürde sık önerilen bu yöntem verinin %10'unu
+  şifreliyor ama yapının büyük kısmını sızdırıyor (kenar korelasyonu 0,62). Sebep şu: P-kareler fark
+  (residual) ve intra bloklar taşıyor, saldırgan bunları sahte bir referans üzerine çözebiliyor.
+- **Ne kadar değil, NEYİ şifrelediğin önemli.** Her slice'ın yalnızca ilk 32 baytını şifrelemek (%0,7),
+  standart çözücü kullanan saldırgana karşı tam şifrelemeyle aynı sonucu veriyor (kenar ≈ 0).
+- **Hız kazancı yok (ölçülmüş bulgu).** AES-NI olan bir işlemcide tam AES-GCM kare başına ≈ 8 µs
+  şifreleme + 9 µs çözme (≈ 2,5 GB/s), yani darboğaz değil. Seçici modlar Python'daki bölme ve birleştirme kopyaları yüzünden
+  daha yavaş. Seçici şifrelemenin hız avantajı ancak donanım AES desteği olmayan zayıf işlemcilerde
+  (ör. mikrodenetleyici) ortaya çıkabilir. Bu bir hipotez, bu projede ölçülmedi.
+- **Sınırlama:** Bu proje x264 `ultrafast` kullanıyor, bu da CAVLC demek (`cabac=0`, kare başına 3 slice).
+  Kararlı bir saldırgan, CAVLC'de şifreli bölgeden sonra bit hizasını deneme-yanılmayla yeniden yakalamayı
+  deneyebilir. Bu yüzden `slicehdr` "algısal" koruma sayılmalı. Tam gizlilik gerekiyorsa `all` kullanılmalı.
+  Maliyeti zaten ihmal edilebilir.
+- **Mühendislik notu:** `slicehdr` ilk sürümde JPEG verisindeki rastlantısal `00 00 01` dizilerini
+  NAL sanıyor ve kareyi neredeyse açık bırakıyordu. Bunu test yakaladı. Artık Annex-B başlangıç koduyla
+  başlamayan veri tamamen şifreleniyor.
+
+### Deney: ROI (ilgi bölgesi) şifreleme
+
+```bash
+python scripts/roi_encryption.py                                  # ROI = kişiler (VisDrone kategori 1,2)
+python scripts/roi_encryption.py --cats 3,10 --tag _araclar       # ROI = bisiklet/motosiklet (seyrek)
+```
+
+Senaryo: İHA kamu alanı üzerinde uçarken yalnız kişilerin (KVKK/GDPR) ya da yalnız hassas nesnelerin
+gizlenmesi, sahnenin geri kalanının açık kalması. ROI, VisDrone etiketlerinden gelir. Karşılaştırılan yöntemler:
+
+| Yöntem | Nasıl |
+|---|---|
+| `all` | Referans: tüm kare AEAD ile şifreli |
+| `pixel` | Klasik görüntü şifreleme: ROI pikselleri AES-CTR ile karıştırılır, **sonra** H.264 ile kodlanır |
+| `slice5` | Bit akışında: x264'ün varsayılan 5 slice'ından ROI'ye değenler şifreli (`roi_slice_regions`) |
+| `slicerow` | Bit akışında: her MB satırı ayrı slice (`slice-max-mbs=40`), ROI satırları şifreli |
+
+Bit akışı yöntemlerinde bütün baytlar AEAD ile doğrulanır ve yetkili alıcı akışı birebir çözer.
+Sonuçlar (VisDrone, 640×360, H.264 CRF=23, 300 kare):
+
+| | Kişiler (piksellerin %12'si, satırların %85'i) | | | Bisiklet/motosiklet (piksellerin %0,7'si, satırların %20'si) | | |
+|---|---|---|---|---|---|---|
+| **Yöntem** | Şifreli bayt | Saldırgan: ROI dışı görünürlük | Yetkili ROI PSNR | Şifreli bayt | Saldırgan: ROI dışı görünürlük | Yetkili ROI PSNR |
+| `all` | %100 | 0,00 | 31,5 dB | %100 | 0,00 | 31,8 dB |
+| `pixel` | %0 (+%61 bant!) | 0,93 | **9,9 dB** | %0 (+%5 bant) | 0,99 | **9,8 dB** |
+| `slice5` | %100 | 0,00 | 31,5 dB | %52 | 0,60 | 31,8 dB |
+| `slicerow` | %82 | 0,25 | 31,5 dB | **%27** | **0,80** | 31,8 dB |
+
+"Görünürlük", saldırgan görüntüsündeki ROI dışı kenarların orijinalle korelasyonu (1 = sahne tamamen görünür).
+Tüm yöntemlerde saldırganın ROI içi kenar korelasyonu ≈ 0, yani ROI dört yöntemde de gizli.
+Görseller: `results/roi_view.png`, `results/roi_view_araclar.png`.
+
+Yorumlar (raporun tartışma bölümü):
+- **Piksel alanında ROI şifreleme kayıplı sıkıştırmayla bağdaşmıyor (ölçülmüş bulgu).** Şifreli pikseller
+  H.264'ten geçince bozuluyor ve **yetkili alıcı da ROI'yi geri alamıyor** (PSNR ≈ 10 dB, görüntüde gürültü
+  olarak kalıyor). Ayrıca gürültü sıkıştırılamadığı için bant genişliği %61 artıyor. Klasik görüntü şifreleme
+  makaleleri (kaotik/NPCR/UACI, `analyze_image_crypto.py`) bu sorunu genellikle görmezden geliyor.
+- **Bit akışı alanında ROI şifreleme tersine çevrilebilir ve neredeyse bedava.** Satır başına slice
+  kullanmanın bant genişliği maliyeti yalnızca %1 (5,16 → 5,21 Mbit/s). Yetkili alıcı kayıpsız çözüyor.
+- **Hassasiyet, slice yapısıyla sınırlı.** H.264 slice'ları yatay şeritler. ROI tüm kareye dağılmışsa
+  (42 kişi, satırların %85'i), satır hassasiyeti bile sahnenin çoğunu şifrelemek zorunda kalıyor
+  (görünürlük 0,25). ROI seyrekse (2 nesne), şifreli veri %27'ye iniyor ve sahne büyük ölçüde görünür kalıyor (0,80).
+  Dikdörtgen bölgeler için HEVC tile'ları veya H.264 FMO (x264 desteklemiyor) gerekir; bu gelecek çalışma.
+- **Üst veri sızıntısı:** Seçici paket indeksi açık. Hangi satırların şifreli olduğu, yani kişilerin
+  hangi yükseklikte bulunduğu, ve şifreli slice boyutları (hareket miktarı) saldırgana görünür.
+  Piksel yönteminde ise ROI maskesinin alıcıya ayrıca iletilmesi gerekir.
+- **ROI, etiketler (ya da nesne tespiti) kadar iyi olabilir.** Etiketlenmemiş kişiler (ör. kare 45'teki alt
+  sıradaki oyuncular) her yöntemde açık kalıyor. Gerçek sistemde bu bir dedektör (ör. YOLO) gerektirir ve onun
+  kaçırdıkları sızıntıdır.
+
 ### UDP protokolü
 ```
 El sıkışma:  İHA ── HS(rol=0, eph_pub, Sign_drone(eph_pub)) ──▶ YKİ
@@ -218,7 +320,7 @@ Kapanış:     AEAD ile mühürlenmiş BYE (sahte "kapat" mesajı kabul edilmez)
 | **2. Temel kriptografi** ✅ | 3 | AEAD kare şifreleme, imzalı ECDH, testler | iskelette hazır |
 | **3. Doğrulama** ✅ | 4 | GOP imzası, replay penceresi, saldırı simülasyonu | `demo.py --attack all` |
 | **4. Ağ katmanı** ✅ | 5–6 | UDP + parçalama, imza bekletme, kısmi GOP doğrulama, kayıp taraması | `udp_sender.py`, `udp_receiver.py`, `loss_sweep.py` |
-| **5. Video kriptolojisi deneyleri** ◐ | 6–7 | ✅ H.264 desteği, JPEG karşılaştırması, I-kare/imza/tümü koruması (`--protect`). Kalan: (b) yalnız I-kare şifreleme, (c) ROI şifreleme ölçümü, kısa GOP / FEC denemesi | Karşılaştırma tablosu |
+| **5. Video kriptolojisi deneyleri** ◐ | 6–7 | ✅ H.264, JPEG karşılaştırması, kayıp koruması (`--protect`), seçici şifreleme + sızıntı ölçümü (`--encrypt`), ROI şifreleme (piksel vs slice). Kalan (isteğe bağlı): kısa GOP / FEC denemesi | `loss_sweep.png`, `selective_*.png`, `roi_*.png` |
 | **6. Ölçüm & analiz** | 8 | Entropi, histogram, korelasyon, NPCR/UACI, anahtar hassasiyeti; FPS, gecikme, ek yük, CPU; AES-GCM vs ChaCha20 | Grafikler (`notebooks/`) |
 | **7. Rapor & sunum** | 9–10 | Rapor, canlı demo (saldırı yakalanırken), sınırlamalar | `docs/rapor/` |
 

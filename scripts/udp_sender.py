@@ -35,14 +35,17 @@ def main():
     ap.add_argument("--loss", type=float, default=0.0, help="datagram kayıp oranı benzetimi (0-1)")
     ap.add_argument("--protect", default="none", choices=["none", "key", "all"],
                     help="key: I-kare + imza 2 kez, all: her paket 2 kez")
+    ap.add_argument("--encrypt", default="all", choices=["all", "key", "slicehdr", "none"],
+                    help="seçici şifreleme politikası (her durumda tamamı doğrulanır)")
     a = ap.parse_args()
 
     k = Path(a.keys)
     s = UdpSender((a.host, a.port), load_private(k / "drone.key"), load_public(k / "gcs.pub"),
-                  a.alg, a.gop, loss=a.loss, protect=a.protect)
+                  a.alg, a.gop, loss=a.loss, protect=a.protect, encrypt=a.encrypt)
     print(f"El sıkışma -> {a.host}:{a.port} ...")
     keys = s.handshake()
-    print(f"Oturum kuruldu: {keys.session_id.hex()}  alg={a.alg}  codec={a.codec}  koruma={a.protect}")
+    print(f"Oturum kuruldu: {keys.session_id.hex()}  alg={a.alg}  codec={a.codec}  "
+          f"koruma={a.protect}  şifreleme={a.encrypt}")
 
     enc = make_encoder(a.codec, width=a.width, height=a.height, fps=int(a.fps), gop=a.gop,
                        quality=a.quality, crf=a.crf)

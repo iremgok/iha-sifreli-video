@@ -8,6 +8,7 @@ FLAG_VIDEO = 0x01
 FLAG_SIG = 0x02
 FLAG_KEYFRAME = 0x04
 FLAG_BYE = 0x08      # kimliği doğrulanmış oturum sonu (sahte "kapat" mesajı engellenir)
+FLAG_PARTIAL = 0x10  # seçici şifreleme: yalnız belirtilen bölgeler şifreli, tamamı doğrulanmış
 
 # magic(2) ver(1) flags(1) session_id(8) seq(8) ts_us(8) payload_len(4) = 32 bayt
 HDR = struct.Struct("!2sBB8sQQI")

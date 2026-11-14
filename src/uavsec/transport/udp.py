@@ -129,8 +129,10 @@ class UdpSender:
     """
 
     def __init__(self, addr, identity, gcs_identity_pub, alg="aes-gcm", gop_size=30,
-                 loss: float = 0.0, seed: int | None = None, protect: str = "none"):
+                 loss: float = 0.0, seed: int | None = None, protect: str = "none",
+                 encrypt: str = "all"):
         self.p_copies, self.key_copies, self.sig_copies = PROTECT[protect]
+        self._encrypt = encrypt
         self.addr = addr
         self._id = identity
         self._gcs_pub = gcs_identity_pub
@@ -161,7 +163,7 @@ class UdpSender:
             if p is None or p[0] != ROLE_GCS:
                 continue
             keys = derive_session(hello, p[1], p[2], self._gcs_pub, "drone")  # MITM -> InvalidSignature
-            self.tx = Sender(keys, self._id, self._alg, self._gop)
+            self.tx = Sender(keys, self._id, self._alg, self._gop, self._encrypt)
             return keys
         raise TimeoutError("yer istasyonu yanıt vermedi")
 
