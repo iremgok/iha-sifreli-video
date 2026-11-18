@@ -1,0 +1,4 @@
+Yontem,Entropi,Korelasyon_Yatay,Korelasyon_Dikey,Korelasyon_Capraz,Gecikme_ms,FPS
+Orijinal (Plain),6.0967,0.9364,0.9429,0.8874,0.00,14705882.4
+Tam Sifreli (AES-CTR),7.9997,0.0152,0.0160,-0.0288,1.47,680.7
+Kademeli (Two-Tier),5.0150,0.8375,0.7937,0.8056,0.33,3007.5

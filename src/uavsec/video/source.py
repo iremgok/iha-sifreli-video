@@ -1,5 +1,8 @@
 """Video kaynağı: dosya, kamera veya (veri seti yoksa) sentetik kareler."""
+from __future__ import annotations
 from collections.abc import Iterator
+
+
 
 import cv2
 import numpy as np
