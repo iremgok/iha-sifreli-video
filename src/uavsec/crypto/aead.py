@@ -14,6 +14,8 @@
              Böylece açık kısımlar dahil HER BAYT doğrulanır; yalnız gizlilik seçicidir.
              Boş indeks => yalnız doğrulama (gizlilik yok), GMAC benzeri.
 """
+from __future__ import annotations
+
 import struct
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
