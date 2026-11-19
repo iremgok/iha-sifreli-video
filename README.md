@@ -63,17 +63,20 @@ iha-sifreli-video/
 ├── data/raw/ , data/processed/  # veri seti (git'e eklenmez)
 ├── src/uavsec/
 │   ├── crypto/
-│   │   ├── keys.py              # Ed25519 kimlik, X25519 ECDH, HKDF  ✅
+│   │   ├── keys.py              # Ed25519 kimlik, X25519 ECDH, HKDF; hibrit X25519+ML-KEM ✅
+│   │   ├── pqc.py               # ML-KEM-768 (NIST FIPS 203) — B. Alaka            ✅
 │   │   ├── aead.py              # kare başına AES-GCM / ChaCha20, tam + seçici mod ✅
 │   │   ├── selective.py         # seçici şifreleme politikaları (all/key/slicehdr/none) ✅
 │   │   ├── perceptual.py        # AES-CTR tam kare / ROI şifreleme   ✅
-│   │   └── chaotic.py           # lojistik harita (karşılaştırma)    ✅
+│   │   ├── chaotic.py           # lojistik harita (karşılaştırma)    ✅
+│   │   └── two_tier.py          # kademeli gizlilik filtresi (ROI AES-CTR + arka plan mozaik) — B. Alaka ✅
 │   ├── auth/
 │   │   ├── signer.py            # GOP Ed25519 imzası                 ✅
 │   │   └── replay.py            # kayan pencere                      ✅
 │   ├── transport/
 │   │   ├── packet.py            # başlık formatı                     ✅
-│   │   └── udp.py               # el sıkışma, parçalama, UdpSender/UdpReceiver ✅
+│   │   ├── udp.py               # el sıkışma, parçalama, UdpSender/UdpReceiver ✅
+│   │   └── fec.py               # XOR ileri hata düzeltme (k veri + 1 parite) — B. Alaka ✅
 │   ├── video/source.py          # dosya/kamera/sentetik, JPEG        ✅
 │   ├── video/codec.py           # JPEG / H.264 kodlayıcı, otomatik çözücü ✅
 │   ├── experiments/
@@ -92,9 +95,10 @@ iha-sifreli-video/
 │   ├── loss_sweep.py            # kayıp × codec × koruma deneyi      ✅
 │   ├── selective_encryption.py  # seçici şifreleme: maliyet + sızıntı ✅
 │   ├── roi_encryption.py        # ROI şifreleme: piksel vs slice     ✅
+│   ├── run_benchmarks.py        # entropi/korelasyon grafikleri, FEC Monte Carlo — B. Alaka ✅
 │   └── prepare_dataset.py       # kare klasörü → MP4                 ✅
 ├── run_experiments.py           # master deney: diziler × codec × algoritma → master_metrics.csv ✅
-├── tests/                       # 52 test (güvenlik, UDP, codec, koruma, seçici, ROI, metrikler, teslim) ✅
+├── tests/                       # 71 test (güvenlik, UDP, codec, koruma, seçici, ROI, metrikler, teslim, PQC, FEC) ✅
 ├── keys/                        # üretilen anahtarlar (git'e eklenmez)
 ├── notebooks/                   # grafikler / analiz
 ├── results/                     # çıktı görseller, CSV
@@ -418,6 +422,40 @@ El sıkışma:  İHA ── HS(rol=0, eph_pub, Sign_drone(eph_pub)) ──▶ YK
 Veri:        AEAD paketi (≤ ~50 KB) → 1386 baytlık FR parçaları → UDP
 Kapanış:     AEAD ile mühürlenmiş BYE (sahte "kapat" mesajı kabul edilmez)
 ```
+
+### Kuantum sonrası hibrit anahtar değişimi, FEC ve kademeli gizlilik (B. Alaka, `busra/analiz-ve-raporlama`)
+
+```bash
+python scripts/run_benchmarks.py
+```
+
+| Modül | Ne yapar | Durum |
+|---|---|---|
+| `crypto/pqc.py` + `keys.make_hybrid_*_hello` / `derive_hybrid_session` | X25519 sırrı ‖ **ML-KEM-768** (NIST FIPS 203) sırrı → HKDF. Saldırganın oturum anahtarını bulması için ikisini de kırması gerekir ("şimdi kaydet, sonra çöz" saldırısına karşı). İki taraf da anahtar/kapsülünü imzalar; ML-KEM açık anahtarı ve kapsülü HKDF'e bağlanır | Kütüphane + 8 test. UDP el sıkışmasına henüz bağlı değil (el sıkışma paketi ≈ 2,3 KB'a çıkar, parçalama gerekir) |
+| `transport/fec.py` | Her k veri parçasına 1 XOR parite; bloktaki herhangi 1 kayıp kurtarılır | Kütüphane + 4 test. `UdpSender`'a henüz bağlı değil |
+| `crypto/two_tier.py` | ROI'ler AES-CTR ile karıştırılır (+%15 kenar payı), arka plan mozaiklenir | Kütüphane + 7 test. **Gizlilik filtresidir, şifreleme değil:** mozaik geri alınamaz; yetkili alıcıya iletim için `roi_slice_regions` kullanın |
+
+FEC Monte Carlo sonucu (`fec.FecBlock` ile; 16 parça/kare = VisDrone H.264; bağımsız kayıp; 4000 deneme):
+
+| Datagram kaybı | Korumasız | XOR-FEC k=4 (ek yük %25) | Kopya ×2 (ek yük %100) |
+|---|---|---|---|
+| %1 | %85,4 | **%99,7** | %99,8 |
+| %3 | %60,3 | %96,7 | %98,5 |
+| %5 | %43,8 | %91,0 | %96,5 |
+| %10 | %19,1 | %71,0 | %85,7 |
+
+XOR-FEC, düşük kayıpta kopya gönderiminin neredeyse aynısını **dörtte bir maliyetle** sağlıyor. Yüksek kayıpta
+(bir blokta 2+ kayıp) geride kalıyor. Bu yüzden FEC'in `--protect` seçeneği olarak UDP'ye bağlanması değerli bir sonraki adım.
+
+Merge sırasında yapılan düzeltmeler:
+- **`pqc.py` gerçek ML-KEM-768 ile değiştirildi.** İlk sürüm, Kyber boyutlarına doldurulmuş X448 ECDH kullanıyordu.
+  X448 de Shor algoritmasıyla kırılabildiği için kuantum sonrası güvenlik sağlamıyordu. Arayüz korundu; gerçek
+  FIPS 203 gerçeklemesiyle birlikte çalışabilirlik testi eklendi.
+- **`two_tier.py` anahtar akışı tekrarı düzeltildi.** Aynı karedeki tüm ROI'ler aynı (anahtar, sayaç) ile şifreleniyordu
+  (two-time pad: iki ROI'nin XOR'u düz metinlerin XOR'unu sızdırıyordu). Artık her (kare, ROI) çifti ayrı bir sayaç bloğu alıyor.
+- **`run_benchmarks.py`:** FEC eğrisi teorik formül yerine `FecBlock` ile Monte Carlo benzetimi oldu. Eski formül parite paketinin
+  kaybını hesaba katmıyordu. Kopya ×2 karşılaştırması eklendi, VisDrone karesi ve rastgele anahtar kullanılıyor.
+- Üretilmiş `results/*.png|csv` dosyaları ve bunları depoya alan `.gitignore` değişikliği merge'e alınmadı (scriptle yeniden üretilebilir).
 
 ### Teslim modları: canlı ve adli (`--delivery`)
 
