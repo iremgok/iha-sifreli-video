@@ -178,17 +178,23 @@ class UdpSender:
                 copies = self.sig_copies
             else:
                 copies = self.key_copies if keyframe else self.p_copies
-            frags = fragment(self._mid, pkt)
-            for _ in range(copies):
-                for d in frags:
-                    self.datagrams += 1
-                    if self.loss and self._rng.random() < self.loss:
-                        self.dropped += 1
-                        continue
-                    self._send(d)
-            self._mid += 1
+            self._send_packet(pkt, copies)
+
+    def _send_packet(self, pkt: bytes, copies: int) -> None:
+        frags = fragment(self._mid, pkt)
+        for _ in range(copies):
+            for d in frags:
+                self.datagrams += 1
+                if self.loss and self._rng.random() < self.loss:
+                    self.dropped += 1
+                    continue
+                self._send(d)
+        self._mid += 1
 
     def close(self) -> None:
+        sig = self.tx.flush()
+        if sig is not None:
+            self._send_packet(sig, self.sig_copies)
         for _ in range(3):                     # BYE kaybolmasın diye 3 kez (her biri yeni seq)
             for d in fragment(self._mid, self.tx.bye()):
                 self._send(d)

@@ -41,7 +41,13 @@ class GopSigner:
         self._digests.append(hashlib.sha256(packet).digest())
         if len(self._digests) < self._n:
             return None
-        msg = _HDR.pack(self._first, seq) + b"".join(self._digests)
+        return self.flush(seq)
+
+    def flush(self, last_seq: int) -> bytes | None:
+        """Akış sonunda varsa son, eksik dolmuş grubun imzasını üretir."""
+        if self._first is None:
+            return None
+        msg = _HDR.pack(self._first, last_seq) + b"".join(self._digests)
         self._digests, self._first = [], None
         return msg + self._id.sign(msg)
 

@@ -65,6 +65,9 @@ def main():
         raw_bytes += len(data)
         channel += tx.send_frame(data, key)
         n += 1
+    sig = tx.flush()
+    if sig is not None:
+        channel.append(sig)
     t_enc = time.perf_counter() - t0
     wire = sum(len(p) for p in channel)
 

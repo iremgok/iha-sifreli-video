@@ -2,7 +2,7 @@
 Akademik Kriptografi, Kuantum ve Ag Performansi Deney Motoru.
 
 Bu script:
-1. Orijinal kare ile AES-CTR, AES-GCM ve Kademeli Gizlilik yontemlerini karsilastirir,
+1. Orijinal kare ile AES-CTR ve Kademeli Gizlilik yontemlerini karsilastirir,
 2. Shannon Entropisi ve 3 yonlu komsu piksel korelasyonunu olcer,
 3. Histogram ve korelasyon sacilma (scatter) grafiklerini cizer,
 4. FEC (Ileri Hata Duzeltme) basarim egrisini simule eder,
@@ -85,38 +85,38 @@ def main():
 
     # 2. Yontemleri uret
     print("[2/5] Kriptografik donusumler gerceklestiriliyor...")
-    c_full = ctr_full(img, key, seq=1)
-    c_two_tier = two_tier_protect(img, key, seq=1, rois=[roi], protect_bg=True)
-
-    methods = {
-        "Orijinal (Plain)": img,
-        "Tam Sifreli (AES-CTR)": c_full,
-        "Kademeli (Two-Tier)": c_two_tier,
-    }
+    methods = (
+        ("Orijinal (Plain)", None),
+        ("Tam Sifreli (AES-CTR)", lambda: ctr_full(img, key, seq=1)),
+        ("Kademeli (Two-Tier)", lambda: two_tier_protect(img, key, seq=1, rois=[roi], protect_bg=True)),
+    )
+    images = {}
 
     # 3. Metrikleri hesapla ve konsola bas
-    print("[3/5] Entropi, korelasyon ve FPS olcumleri yapiliyor...\n")
+    print("[3/5] Entropi, korelasyon ve donusum hizi olculuyor...\n")
     results = []
 
-    header = f"{'Yontem':24s} {'Entropi':>8s} {'Korel(Yatay)':>13s} {'Korel(Dikey)':>13s} {'Gecikme(ms)':>12s} {'FPS':>8s}"
+    header = (f"{'Yontem':24s} {'Entropi':>8s} {'Korel(Yatay)':>13s} {'Korel(Dikey)':>13s} "
+              f"{'Donusum (ms)':>13s} {'Donusum (FPS)':>14s}")
     print(header)
     print("-" * len(header))
 
-    for name, data in methods.items():
+    for name, transform in methods:
+        data = img if transform is None else transform()
+        images[name] = data
         ent = M.entropy(data)
         corr_h = M.adjacent_correlation(data, direction="h", n=5000)
         corr_v = M.adjacent_correlation(data, direction="v", n=5000)
         corr_d = M.adjacent_correlation(data, direction="d", n=5000)
 
-        # 50 tekrar ile hiz ve gecikme olcumu
-        t0 = time.perf_counter()
-        for _ in range(50):
-            if name == "Tam Sifreli (AES-CTR)":
-                _ = ctr_full(img, key, 1)
-            elif name == "Kademeli (Two-Tier)":
-                _ = two_tier_protect(img, key, 1, rois=[roi], protect_bg=True)
-        dur = (time.perf_counter() - t0) / 50 * 1000
-        fps = 1000.0 / dur if dur > 0 else 999.0
+        duration_ms = fps = ""
+        if transform is not None:
+            t0 = time.perf_counter()
+            for _ in range(50):
+                transform()
+            duration = (time.perf_counter() - t0) / 50
+            duration_ms = f"{duration * 1000:.2f}"
+            fps = f"{1.0 / duration:.1f}"
 
         results.append({
             "Yontem": name,
@@ -124,11 +124,12 @@ def main():
             "Korelasyon_Yatay": f"{corr_h:.4f}",
             "Korelasyon_Dikey": f"{corr_v:.4f}",
             "Korelasyon_Capraz": f"{corr_d:.4f}",
-            "Gecikme_ms": f"{dur:.2f}",
-            "FPS": f"{fps:.1f}",
+            "Donusum_ms": duration_ms,
+            "Donusum_FPS": fps,
         })
 
-        print(f"{name:24s} {ent:8.4f} {corr_h:13.4f} {corr_v:13.4f} {dur:12.2f} {fps:8.1f}")
+        print(f"{name:24s} {ent:8.4f} {corr_h:13.4f} {corr_v:13.4f} "
+              f"{duration_ms or '-':>13s} {fps or '-':>14s}")
 
     # CSV olarak kaydet
     csv_path = out_dir / "akademik_metrik_raporu.csv"
@@ -137,6 +138,8 @@ def main():
         writer.writeheader()
         writer.writerows(results)
     print(f"\n[+] Tablo kaydedildi: {csv_path.name}")
+    c_full = images["Tam Sifreli (AES-CTR)"]
+    c_two_tier = images["Kademeli (Two-Tier)"]
 
     # 4. Gorsel Grafikler: Histogram
     print("[4/5] Histogram ve Korelasyon grafikleri ciziliyor...")
