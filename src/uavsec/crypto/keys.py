@@ -55,23 +55,50 @@ def public_bytes(key) -> bytes:
     return key.public_key().public_bytes(**_RAW)
 
 
-def save_identity(key: Ed25519PrivateKey, prefix: str | Path) -> None:
-    """<prefix>.key (gizli, 32 B ham) ve <prefix>.pub (açık, 32 B ham) yazar.
-    Not: gerçek sistemde gizli anahtar TPM / secure element'te veya parolalı PEM'de tutulur."""
+def subkey(keys: SessionKeys, label: bytes, length: int = 32) -> bytes:
+    """Oturum anahtarından etiketle ayrılmış alt anahtar (HKDF-Expand). Ör. parça MAC anahtarı.
+    Aynı anahtarı iki farklı amaçla kullanmamak (anahtar ayrımı) için."""
+    return HKDF(algorithm=hashes.SHA256(), length=length, salt=keys.session_id,
+                info=b"uavsec subkey " + label).derive(keys.enc_key)
+
+
+def save_identity(key, prefix: str | Path, passphrase: bytes | None = None) -> None:
+    """<prefix>.key (gizli) ve <prefix>.pub (açık, ham) yazar. Ed25519 ve ML-DSA anahtarlarını destekler.
+
+    passphrase verilirse gizli anahtar PKCS#8 PEM olarak parolayla şifrelenir (scrypt/PBKDF2 + AES-256);
+    verilmezse ham yazılır. Gerçek İHA'da gizli anahtar TPM / secure element / HSM içinde tutulmalı ve
+    dışarı çıkarılamamalıdır; parolalı dosya, ele geçirilen diskten anahtar okunmasını zorlaştırır."""
     prefix = Path(prefix)
     prefix.parent.mkdir(parents=True, exist_ok=True)
-    priv = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
-                             serialization.NoEncryption())
+    if passphrase:
+        priv = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                 serialization.BestAvailableEncryption(passphrase))
+    else:
+        priv = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                 serialization.NoEncryption())
     prefix.with_suffix(".key").write_bytes(priv)
     prefix.with_suffix(".pub").write_bytes(public_bytes(key))
 
 
-def load_private(path: str | Path) -> Ed25519PrivateKey:
-    return Ed25519PrivateKey.from_private_bytes(Path(path).read_bytes())
+def load_private(path: str | Path, passphrase: bytes | None = None, kind: str = "ed25519"):
+    """Ham veya parolalı PEM gizli anahtarı yükler. kind: 'ed25519' | 'mldsa65' (ham biçim için)."""
+    data = Path(path).read_bytes()
+    if data.startswith(b"-----BEGIN"):
+        if not passphrase and b"ENCRYPTED" in data:
+            raise ValueError(f"{path} parolayla şifreli; parola gerekli (UAVSEC_KEY_PASS)")
+        return serialization.load_pem_private_key(data, password=passphrase or None)
+    if kind == "mldsa65":
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+        return MLDSA65PrivateKey.from_seed_bytes(data)
+    return Ed25519PrivateKey.from_private_bytes(data)
 
 
-def load_public(path: str | Path) -> Ed25519PublicKey:
-    return Ed25519PublicKey.from_public_bytes(Path(path).read_bytes())
+def load_public(path: str | Path, kind: str = "ed25519"):
+    data = Path(path).read_bytes()
+    if kind == "mldsa65":
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+        return MLDSA65PublicKey.from_public_bytes(data)
+    return Ed25519PublicKey.from_public_bytes(data)
 
 
 def make_hello(identity: Ed25519PrivateKey) -> Hello:

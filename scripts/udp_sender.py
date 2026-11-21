@@ -1,7 +1,12 @@
 """İHA tarafı: videoyu şifreleyip UDP ile gönderir.
 
   python scripts/udp_sender.py --host 127.0.0.1 --port 5600
-  python scripts/udp_sender.py --video data/processed/sample.mp4 --fps 30 --loss 0.02
+  python scripts/udp_sender.py --video data/processed/sample.mp4 --codec h264 --fps 30 --loss 0.02 --protect fec
+  python scripts/udp_sender.py --video data/processed/sample.mp4 --codec h264 --klv --pad 4096
+
+Varsayılanlar: el sıkışma v2 (X25519 + ML-KEM-768 hibrit, transcript imzası, anahtar onayı),
+keys/ca.pub varsa sertifika + iptal listesi, keys/drone_mldsa.key varsa hibrit Ed25519 + ML-DSA-65
+GOP imzası, parça MAC'i, her 2^16 pakette anahtar yenileme.
 """
 import argparse
 import statistics
@@ -11,8 +16,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from uavsec.crypto.keys import load_private, load_public  # noqa: E402
-from uavsec.transport.udp import UdpSender  # noqa: E402
+from uavsec.keystore import load_material  # noqa: E402
+from uavsec.transport.udp import PROTECT, UdpSender  # noqa: E402
+from uavsec.video import klv  # noqa: E402
 from uavsec.video.codec import make_encoder  # noqa: E402
 from uavsec.video.source import frames  # noqa: E402
 
@@ -33,31 +39,47 @@ def main():
     ap.add_argument("--alg", default="aes-gcm", choices=["aes-gcm", "chacha20"])
     ap.add_argument("--gop", type=int, default=30)
     ap.add_argument("--loss", type=float, default=0.0, help="datagram kayıp oranı benzetimi (0-1)")
-    ap.add_argument("--protect", default="none", choices=["none", "key", "all"],
-                    help="key: I-kare + imza 2 kez, all: her paket 2 kez")
+    ap.add_argument("--loss-model", default="bernoulli", choices=["bernoulli", "gilbert"],
+                    help="gilbert: öbek (burst) kayıp")
+    ap.add_argument("--burst", type=float, default=4.0, help="gilbert: ortalama öbek uzunluğu (datagram)")
+    ap.add_argument("--protect", default="none", choices=list(PROTECT),
+                    help="key: I-kare + imza 2 kez, all: her paket 2 kez, fec: 4 parçaya 1 XOR parite")
+    ap.add_argument("--interleave", action="store_true", help="kopyaları zamana yay (öbek kayba karşı)")
     ap.add_argument("--encrypt", default="all", choices=["all", "key", "slicehdr", "none"],
                     help="seçici şifreleme politikası (her durumda tamamı doğrulanır)")
+    ap.add_argument("--pad", type=int, default=None, help="kareleri bu boyutun katına dolgula (trafik analizi)")
+    ap.add_argument("--klv", action="store_true", help="her kareyle SENTETİK KLV telemetri gönder (imzalı)")
+    ap.add_argument("--no-pq", action="store_true", help="ML-KEM'siz klasik el sıkışma (YKİ reddeder)")
+    ap.add_argument("--no-pq-sign", action="store_true", help="ML-DSA olmadan yalnız Ed25519 GOP imzası")
     a = ap.parse_args()
 
-    k = Path(a.keys)
-    s = UdpSender((a.host, a.port), load_private(k / "drone.key"), load_public(k / "gcs.pub"),
-                  a.alg, a.gop, loss=a.loss, protect=a.protect, encrypt=a.encrypt)
+    m = load_material(a.keys, "drone")
+    s = UdpSender((a.host, a.port), m.identity, m.trust, a.alg, a.gop, loss=a.loss, protect=a.protect,
+                  encrypt=a.encrypt, cert=m.cert, pq=not a.no_pq,
+                  pq_identity=None if a.no_pq_sign else m.pq_identity, pad_to=a.pad,
+                  loss_model=a.loss_model, burst=a.burst, interleave=a.interleave)
     print(f"El sıkışma -> {a.host}:{a.port} ...")
-    keys = s.handshake()
-    print(f"Oturum kuruldu: {keys.session_id.hex()}  alg={a.alg}  codec={a.codec}  "
-          f"koruma={a.protect}  şifreleme={a.encrypt}")
+    r = s.handshake()
+    sign = "Ed25519 + ML-DSA-65" if (m.pq_identity is not None and not a.no_pq_sign) else "Ed25519"
+    print(f"Oturum kuruldu: {r.keys.session_id.hex()}  anahtar değişimi={'X25519+ML-KEM-768' if r.pq else 'X25519'}"
+          f"  güven={m.mode}  GOP imzası={sign}")
+    print(f"  alg={a.alg}  codec={a.codec}  koruma={a.protect}  şifreleme={a.encrypt}"
+          f"  dolgu={a.pad or 'yok'}  KLV={'açık' if a.klv else 'kapalı'}")
 
     enc = make_encoder(a.codec, width=a.width, height=a.height, fps=int(a.fps), gop=a.gop,
                        quality=a.quality, crf=a.crf)
     period = 1.0 / a.fps
     t_next = t_start = time.perf_counter()
     seal_ms, n = [], 0
+    t0_us = time.time_ns() // 1000
 
     def send(packets):
         nonlocal n
         for data, key in packets:
             t0 = time.perf_counter()
             s.send_frame(data, key)
+            if a.klv:
+                s.send_metadata(klv.synthetic_track(n, a.fps, t0_us))
             seal_ms.append((time.perf_counter() - t0) * 1000)
             n += 1
 

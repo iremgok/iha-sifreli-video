@@ -7,9 +7,10 @@ Oturum kimliği, süreler (ms/µs) ve FPS her çalıştırmada biraz değişir; 
 | Bölüm | Ne gösteriliyor | Süre |
 |---|---|---|
 | 0. Hazırlık | Ortam, ön kontrol | sunumdan önce |
-| 1. Kurulum kontrolü | Sanal ortam + 52 test | ~15 sn |
+| 1. Kurulum kontrolü | Sanal ortam + 106 test | ~15 sn |
 | Adım 1 | VisDrone kareleri + ROI maskeleme | ~45 sn |
 | Adım 2 | H.264 slice tabanlı seçici şifreleme + bant genişliği | ~5 sn (+ isteğe bağlı 15 sn canlı UDP) |
+| Adım 2c–2d (isteğe bağlı) | İçeriden sahte kare, sahte telemetri, gecikme, iptal | ~15 sn |
 | Adım 3 | Saldırgan simülasyonu + sızıntı analizi | ~55 sn |
 | Kapanış | 3 cümlelik özet | ~30 sn |
 
@@ -29,7 +30,16 @@ Oturum kimliği, süreler (ms/µs) ve FPS her çalıştırmada biraz değişir; 
   Test-Path data\raw\VisDrone2019-VID-val\annotations\uav0000086_00000_v.txt
   ```
   İkisi de `True` yazmalı.
-- [ ] Anahtarlar var mı? (`keys\drone.key` … yoksa `python scripts\gen_keys.py --out keys`)
+- [ ] Anahtarlar ve sertifikalar var mı? `keys\ca.pub`, `keys\drone.crt`, `keys\drone_mldsa.key` olmalı.
+  Yoksa (veya eski biçimdeyse):
+  ```powershell
+  python scripts\gen_keys.py --out keys
+  ```
+  **Beklenen (son satırlar):**
+  ```
+  Mod: CA — sertifikalar 365 gün geçerli (İHA seri 1, YKİ seri 2), iptal listesi boş
+  Gizli anahtarlar: parolasız — UAVSEC_KEY_PASS ile parola verin
+  ```
 - [ ] **B planı:** Canlı çalıştırma bozulursa göstermek için hazır görselleri yedekle:
   ```powershell
   Copy-Item results results_yedek -Recurse -Force
@@ -67,12 +77,13 @@ python -m pytest -q
 ```
 **Beklenen çıktı:**
 ```
-....................................................                     [100%]
-52 passed in 2.92s
+........................................................................ [ 67%]
+..................................                                       [100%]
+106 passed in 7.36s
 ```
 
 **Jüriye söyle:**
-- "Sistemin 52 otomatik testi var: anahtar değişimi, şifreleme, değiştirme/tekrar saldırıları, UDP iletimi, seçici ve ROI şifreleme, içeriden sahte kare ve imza silme."
+- "Sistemin 106 otomatik testi var: anahtar değişimi, şifreleme, değiştirme/tekrar saldırıları, UDP iletimi, seçici ve ROI şifreleme, içeriden sahte kare, imza silme, sertifika iptali, kuantum sonrası el sıkışma ve 2.800'den fazla rastgele girdiyle bulanıklaştırma."
 - "Hepsi geçiyor; şimdi canlı gösteriyorum."
 
 ---
@@ -130,13 +141,13 @@ python scripts\demo.py --video data\processed\sample.mp4 --frames 300 --codec h2
 ```
 **Beklenen çıktı:**
 ```
-[el sıkışma] oturum=6510de0a3eec6cd1  alg=aes-gcm  codec=h264
-[gönderici] 300 kare, 497 FPS (kodlama+şifreleme+imza)
+[el sıkışma] v2 oturum=607492db2669befb  anahtar değişimi=X25519+ML-KEM-768  imza=Ed25519+ML-DSA-65  alg=aes-gcm  codec=h264
+[gönderici] 300 kare, 542 FPS (kodlama+şifreleme+imza)
 [boyut]     ort. 21.0 KB/kare  (5.16 Mbit/s @30 FPS)
-[alıcı]     289 kare kabul, 5125 paket/s
-[ek yük]    %0.59  (37880 bayt)
-[ret]       AEAD=2  replay=1  format=0
-[GOP imza]  tam=3  kısmi=7  GEÇERSİZ=0  (imzayla doğrulanan kare: 289/289)
+[alıcı]     289 kare kabul, 2099 paket/s
+[ek yük]    %1.10  (70980 bayt)
+[ret]       AEAD=2  replay=1  format=0  gecikmiş=0
+[GOP imza]  tam=3  kısmi=7  GEÇERSİZ=0  (imzayla doğrulanan paket: 289/289)
 [alarm]     imza alarmı=0 (imzasız kare 0)  sahte kare=0
 [teslim]    immediate: 289 kare uygulamaya/ekrana verildi
    - AEAD etiketi geçersiz (değiştirilmiş paket)
@@ -154,17 +165,17 @@ python scripts\demo.py --video data\processed\sample.mp4 --frames 300 --codec h2
 `[boyut]` satırı yine `5.16 Mbit/s` olmalı.
 
 **Jüriye söyle:**
-- "Önce imzalı anahtar değişimi: X25519 + Ed25519 — ortadaki adam saldırısı imza kontrolünde yakalanır."
+- "Önce el sıkışma: X25519 + ML-KEM-768 hibrit (kuantum sonrası), tüm transcript imzalı ve HMAC ile anahtar onaylı — ortadaki adam ve kuantum sonrası modu düşürme saldırıları reddedilir."
 - "`slicehdr`: her H.264 slice'ının yalnızca **ilk 32 baytı** şifreleniyor — verinin **%0,7**'si. Ama paketin **her baytı** yine AES-GCM ile doğrulanıyor."
-- "Bant genişliği: 5,16 Mbit/s — tam şifrelemeyle aynı. Seçici modun ek yükü kare başına ~90 bayt (%0,59)."
-- "Saldırılar: değiştirilen 2 paket (`AEAD=2`) ve tekrar gönderilen 1 paket (`replay=1`) reddedildi; %2 kayıp yüzünden bazı GOP'lar 'kısmen' doğrulandı ama **gelen 289 karenin 289'u Ed25519 imzasıyla doğrulandı**, `GEÇERSİZ=0`."
+- "Bant genişliği: 5,16 Mbit/s — tam şifrelemeyle aynı. Toplam ek yük %1,1; bunun çoğu her 30 karede bir gönderilen 3,3 KB'lık ML-DSA (kuantum sonrası) imzası."
+- "Saldırılar: değiştirilen 2 paket (`AEAD=2`) ve tekrar gönderilen 1 paket (`replay=1`) reddedildi; %2 kayıp yüzünden bazı GOP'lar 'kısmen' doğrulandı ama **gelen 289 karenin 289'u İHA'nın hibrit imzasıyla doğrulandı**, `GEÇERSİZ=0`."
 
 ### 2b. (İsteğe bağlı, etkileyici) Canlı UDP iletimi — iki terminal (~15 sn)
 **Terminal 1** (Yer Kontrol İstasyonu — önce bu):
 ```powershell
 python scripts\udp_receiver.py --port 5600 --show
 ```
-Beklenen: `0.0.0.0:5600 dinleniyor, İHA bekleniyor ...`
+Beklenen: `0.0.0.0:5600 dinleniyor (immediate teslim, güven=ca, iptal edilen 0), İHA bekleniyor ...`
 
 **Terminal 2** (İHA):
 ```powershell
@@ -172,20 +183,23 @@ python scripts\udp_sender.py --port 5600 --video data\processed\sample.mp4 --cod
 ```
 **Beklenen (Terminal 2):**
 ```
-Oturum kuruldu: ...  alg=aes-gcm  codec=h264  koruma=none  şifreleme=slicehdr
+Oturum kuruldu: 297a660d2bada096  anahtar değişimi=X25519+ML-KEM-768  güven=ca  GOP imzası=Ed25519 + ML-DSA-65
+  alg=aes-gcm  codec=h264  koruma=none  şifreleme=slicehdr  dolgu=yok  KLV=kapalı
 300 kare / 10.0 s  (30.0 FPS)
-datagram: 4824  benzetimle düşürülen: 0
-bant genişliği: 5.24 Mbit/s
+datagram: 4913  benzetimle düşürülen: 0
+bant genişliği: 5.33 Mbit/s
 ```
 **Beklenen (Terminal 1, video penceresi kapandıktan sonra):**
 ```
 kabul edilen kare : 300
-reddedilen        : AEAD=0 replay=0 format=0
+geç gelen kopya/parite: 0   MAC'i geçersiz parça: 0
+reddedilen        : AEAD=0 replay=0 format=0 sıçrama=0 gecikmiş=0
 GOP imzası        : tam=10 kısmi=0 GEÇERSİZ=0
-imzayla doğrulanan: 300/300 kare
+imzayla doğrulanan: 300/300 paket (kare + üst veri)
+el sıkışma        : reddedilen=0 hız sınırına takılan=0
 oturum BYE ile mi : evet
 ```
-**Jüriye söyle:** "Gerçek UDP üzerinden 30 FPS, 5,24 Mbit/s (IP/UDP başlıkları dahil). Pencerede gördüğünüz her kare şifre çözüldükten ve imzası doğrulandıktan sonra gösteriliyor. Oturum sonu (BYE) da kimliği doğrulanmış bir mesaj."
+**Jüriye söyle:** "İki taraf da CA imzalı sertifikasını gösterdi, iptal listesi kontrol edildi. Gerçek UDP üzerinden 30 FPS, 5,33 Mbit/s (IP/UDP başlıkları ve parça MAC'leri dahil); her UDP parçası ayrı bir anahtarla doğrulanıyor, sahte parça kareyi düşüremiyor. Pencerede gördüğünüz her kare şifre çözüldükten ve imzası doğrulandıktan sonra gösteriliyor. Oturum sonu (BYE) da kimliği doğrulanmış bir mesaj."
 
 > Pencere `q` ile erken kapatılabilir. Port meşgulse her iki komutta `--port 5601` kullan.
 
@@ -200,8 +214,8 @@ python scripts\demo.py --video data\processed\sample.mp4 --frames 300 --codec h2
 ```
 **Beklenen (son satırlar):**
 ```
-[ret]       AEAD=0  replay=0  format=0
-[GOP imza]  tam=9  kısmi=0  GEÇERSİZ=1  (imzayla doğrulanan kare: 299/300)
+[ret]       AEAD=0  replay=0  format=0  gecikmiş=0
+[GOP imza]  tam=9  kısmi=0  GEÇERSİZ=1  (imzayla doğrulanan paket: 299/300)
 [alarm]     imza alarmı=0 (imzasız kare 0)  sahte kare=1
 [teslim]    immediate: 300 kare uygulamaya/ekrana verildi
    - GOP 0-29: 1 kare İHA imzasıyla uyuşmuyor (sahte kare, seq [7]) — GÖSTERİLMİŞ OLABİLİR
@@ -227,10 +241,44 @@ python scripts\demo.py --video data\processed\sample.mp4 --frames 300 --codec h2
 
 **Jüriye söyle:**
 - "AES-GCM simetrik: anahtarı bilen yer istasyonu da 'geçerli' paket üretebilir. `AEAD=0` — şifre katmanı bunu yakalayamıyor."
-- "Ama her 30 karede İHA kendi Ed25519 imzasını gönderiyor; imza **hangi karenin** sahte olduğunu söylüyor: seq 7."
+- "Ama her 30 karede İHA kendi hibrit imzasını (Ed25519 + ML-DSA-65) gönderiyor; imza hem şifreli paketi hem düz metni bağlıyor ve **hangi karenin** sahte olduğunu söylüyor: seq 7."
 - "Canlı modda kare 1 saniyeden kısa süre görünmüş olabilir. Adli modda kareler imza doğrulanana kadar bekletiliyor: sahte kare **hiç gösterilmedi**. Bedeli ≈ 1 GOP gecikme (UDP'de ortalama 0,5 sn)."
 - "Saldırgan imzaları silerse sistem sessiz kalmıyor: tek bir alarm olayı açılıyor."
 - "Bu iki açığı, kendi saldırı matrisimizi çalıştırırken bulduk ve kapattık."
+
+### 2d. (İsteğe bağlı) Sahte telemetri, gecikme saldırısı ve iptal (~10 sn)
+
+Sahte konum (KLV telemetri imzalı; içeriden biri 6. konum kaydını değiştiriyor):
+```powershell
+python scripts\demo.py --video data\processed\sample.mp4 --frames 300 --codec h264 --klv --attack forgemeta --delivery verified
+```
+**Beklenen (son satırlar):**
+```
+[teslim]    verified: 300 kare uygulamaya/ekrana verildi (tutulan 1)
+[KLV]       299 telemetri paketi teslim edildi (SENTETİK konum)
+   - GOP 0-29: 1 kare İHA imzasıyla uyuşmuyor (sahte kare, seq [11]) — gösterilmedi
+```
+Gecikme saldırısı (saldırgan 10 paketi 1 sn bekletip iletiyor):
+```powershell
+python scripts\demo.py --video data\processed\sample.mp4 --frames 300 --codec h264 --attack delay --max-age-ms 500
+```
+**Beklenen:** `[ret] ... gecikmiş=10` ve `GECİKMİŞ paket (seq 40, ... ms > 500 ms)` satırları.
+
+İptal (İHA düşürüldü varsayımı; anahtarların KOPYASI üzerinde):
+```powershell
+Copy-Item keys keys_demo -Recurse -Force
+python scripts\revoke.py --keys keys_demo --serial 1
+python scripts\udp_receiver.py --keys keys_demo --port 5601
+```
+İkinci terminalde `python scripts\udp_sender.py --keys keys_demo --port 5601 --frames 10`.
+**Beklenen (Terminal 1):** `REDDEDİLDİ 127.0.0.1:... — sertifika reddedildi: sertifika iptal edilmiş (seri 1)`.
+İHA tarafı `yer istasyonu yanıt vermedi` ile biter (ret nedeni saldırgana bildirilmez). Bitince `Ctrl+C`
+ve `Remove-Item keys_demo -Recurse`.
+
+**Jüriye söyle:**
+- "Konum ve zaman bilgisi de videoyla aynı imzanın içinde: sahte koordinat adli modda hiç gösterilmedi."
+- "Paketi geciktiren saldırganı, el sıkışmada ölçülen saat farkıyla yakalıyoruz; ortak saat gerekmiyor."
+- "Düşürülen bir İHA'nın sertifikası iptal edilince yer istasyonu onunla hiç konuşmuyor."
 
 ---
 
@@ -303,5 +351,6 @@ sayılar birkaç birim değişir, sonuçların yönü aynı kalır).
 | Nonce tekrar ederse? | GCM'de felaket. Nonce = oturum tuzu ‖ 64-bit sıra numarası; her oturum yeni anahtar (efemeral ECDH), sayaç asla tekrar etmez. |
 | İmza varken AEAD neden? / AEAD varken imza neden? | AEAD simetrik: anahtarı bilen yer istasyonu da sahte kare üretebilir. Ed25519 imzası "bu görüntüyü bu İHA çekti" der (inkâr edilemezlik); testte sahte kare imzayla yakalandı. |
 | Paket kaybında ne oluyor? | Kare başı özet listesiyle gelen her kare ayrı doğrulanıyor; ilk tasarımda (tek kök) %0,5 kayıpta imzalar %0'a düşüyordu (`signature_design.png`). |
+| Paket kaybına karşı ne yaptınız? | `--protect fec`: her 4 parçaya 1 XOR parite (+%28 bant). %1 bağımsız kayıpta bozulmadan izlenemeyen kare %93 → %7; kopya ×2 (+%100) %6. Öbek kayıpta FEC zayıflar (%45); zamana yayılmış kopyalar en iyisi (%0,8) (`loss_sweep.png`, `results/gilbert*`). |
 | NPCR neden ~0? | AES-CTR/GCM akış şifresi; düz metnin 1 biti şifreli metnin 1 bitini değiştirir. Güvenlik benzersiz nonce'tan gelir; bu ölçüt modern şifreler için uygun değil. |
-| Gerçek İHA'da çalışır mı? | Protokol taşıma bağımsız (UDP); loopback'te ölçüldü, iki bilgisayar/telsiz testi ve PKI kapsam dışı (README "sınırlamalar"). |
+| Gerçek İHA'da çalışır mı? | Protokol taşıma bağımsız (UDP); loopback'te ölçüldü. Sertifika/iptal (sade bir PKI) var; iki bilgisayar/telsiz testi, gömülü donanım ve TPM/secure element kapsam dışı (`docs/rapor/guvenlik_analizi.md` 2.6). |

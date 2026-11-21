@@ -24,7 +24,7 @@ Korunan özellikler: **gizlilik** (AES-GCM / ChaCha20-Poly1305), **bütünlük v
 veremez, sistem normal çalışır. **Kısmen / açık** = bilinen sınırlama.
 
 Kanıt sütunundaki "Canlı" değerleri, 60 karelik (GOP = 10) bir akışa her saldırı ayrı ayrı uygulanarak elde
-edildi. Referans koşu: 60/60 kare kabul, 6/6 GOP tam doğrulandı. Testler `tests/` klasöründedir (52 test, hepsi geçiyor).
+edildi. Referans koşu: 60/60 kare kabul, 6/6 GOP tam doğrulandı. Testler `tests/` klasöründedir (106 test, hepsi geçiyor).
 
 ### 2.1 İstenen saldırılar
 
@@ -35,7 +35,7 @@ edildi. Referans koşu: 60/60 kare kabul, 6/6 GOP tam doğrulandı. Testler `tes
 | **Tekrar / Replay** | 64-bit sıra numarası + 1024'lük kayan pencere. Pencere **yalnız AEAD doğrulaması başarılı olduktan sonra** güncellenir; böylece sahte yüksek sıra numarasıyla pencere kaydırılamaz. Eski oturumun paketleri yeni oturumda farklı anahtar ve oturum kimliği nedeniyle açılamaz. | **Engellendi** (D-A) | `test_replay_window`. Canlı: replay reddi 1, kabul 60/60. `demo.py --attack all`: "tekrar saldırısı: seq=3" |
 | **Paket Kaybı** (seçici silme veya kayıplı kanal) | Kayıp fiziksel olarak önlenemez. Eksik sıra numaraları GOP imzasında tespit edilir; gelen kareler **tek tek** imzayla doğrulanır (kare başı özet listesi). Hiçbir koşuda kayıp sahte kabule yol açmadı. Kritik paketler `--protect key|all` ile çift gönderilerek kayıp azaltılabilir. | **Tespit edildi**, önlenemez, hafifletilir (D-A / kanal) | `test_udp_lossy`. Canlı (%10 kayıp): kabul 56/60, GOP 1 tam / 3 kısmi / **0 geçersiz**. 96 koşuluk kayıp taraması: 0 sahte kabul (`loss_sweep.png`) |
 | **Sıra Bozma / Out-of-Order** | Her paket bağımsız doğrulanır (nonce = sıra no). Kapsadığı karelerden önce gelen imza paketi 64 sıra numarası boyunca bekletilir. Pencere içindeki sırasız paketler kabul edilir. | **Tolere edildi** (saldırı etkisiz) | `test_pipeline_gop_signature_with_reorder`, `test_fragment_roundtrip_out_of_order`. Canlı: kabul 60/60, GOP 6/6 tam |
-| **MITM** (anahtar değişiminde araya girme, sahte YKİ) | Efemeral X25519 açık anahtarı, tarafın uzun dönemli Ed25519 kimlik anahtarıyla imzalanır. Sahte ya da değiştirilmiş anahtar `InvalidSignature` verir ve oturum **kurulmaz**. Efemeral anahtarlar sayesinde ileri gizlilik sağlanır. | **Engellendi** (D-A) | `test_mitm_handshake_rejected`, `test_udp_fake_gcs_rejected`. Canlı: sahte YKİ kendi imzasıyla → reddedildi; gerçek YKİ imzası + sahte efemeral anahtar → reddedildi |
+| **MITM** (anahtar değişiminde araya girme, sahte YKİ) | El sıkışma v2 (`crypto/handshake.py`): her imza tüm transcript'i (iki tarafın efemeral anahtarları, ML-KEM verisi, sertifikalar, bayraklar, rol, sürüm) kapsar; HKDF'ten türetilen onay anahtarlarıyla HMAC (anahtar onayı); kimlikler CA sertifikası + iptal listesiyle doğrulanır; ML-KEM'siz el sıkışma reddedilir (düşürme koruması). Sahte/değiştirilmiş mesaj `HandshakeError` verir, oturum **kurulmaz**. | **Engellendi** (D-A) | `test_handshake_*`, `test_revoked_drone_rejected`, `test_udp_fake_gcs_rejected`, `test_fuzz_handshake_messages` |
 | **Sahte Kare Enjeksiyonu** | **(a) Dışarıdan (anahtarsız):** oturum kimliği uyuşmazsa biçim reddi; açık başlıktan kopyalansa bile AEAD etiketi tutmaz. **(b) İçeriden (oturum anahtarını bilen):** AEAD geçer. GOP imzası her kareyi ayrı ayrı doğrular ve sahte kareyi **sıra numarasıyla** belirler; aynı GOP'taki meşru kareler yine doğrulanır. Canlı modda (`immediate`) kare imza gelene kadar gösterilmiş olur. **Adli modda** (`--delivery verified`) kareler imzası doğrulanana kadar tamponlanır ve sahte kare **hiç teslim edilmez**. | (a) **Engellendi**. (b) `verified`: **Engellendi**. `immediate`: **Tespit edildi** (≤ 1 GOP gecikmeyle) | (a) Canlı: biçim reddi 1; kopyalanmış oturum kimliği → `InvalidTag`. (b) `test_insider_forgery_never_shown_in_verified_mode`, `test_insider_forgery_shown_in_immediate_mode`. Canlı: sahte 1 (seq 7), imzalı 59/60, verified'da gösterilen 59, tutulan 1 |
 | **I/P Bayrağı Değiştirme** (P-kareyi I-kare göstermek) | Kare türü bayrağı başlıkta taşınır ve AAD olarak doğrulanır; değiştirilirse `InvalidTag`. Böylece saldırgan çözücüyü yanlış kare türüyle yanıltamaz ve koruma/şifreleme politikasını kare türü üzerinden manipüle edemez. | **Engellendi** (D-A) | `test_keyframe_flag_is_authenticated`. Canlı: AEAD reddi 1 |
 
@@ -48,8 +48,12 @@ edildi. Referans koşu: 60/60 kare kabul, 6/6 GOP tam doğrulandı. Testler `tes
 | **İmza paketlerini silme** | Kareler AEAD ile doğrulanmaya devam eder (bütünlük korunur). Bir kare `max(64, 2×GOP)` sıra numarası boyunca hiçbir imzayla kapsanmazsa **imza alarmı** verilir. Alarm olay bazlıdır: bir kez başlar, imzasız kareleri sayar, geçerli imza gelince kapanır. `verified` modda imzasız kareler hiç teslim edilmez. | **Tespit edildi** (`immediate`), **Engellendi** (`verified`) (D-A) | `test_signature_drop_raises_alarm`, `test_alarm_clears_when_signatures_resume`. Canlı: alarm 1, imzasız 60/60; verified'da gösterilen 0 |
 | **Pasif dinleme** (içerik) | AES-GCM / ChaCha20; anahtarın tek biti çıktının ≈%50'sini değiştirir; şifreli kare entropisi 7,9993 bit, komşu piksel korelasyonu ≈ 0. | **Engellendi** (D-P) | `crypto_metrics.py`: avalanche %49,97–50,01, χ² testi geçti |
 | **Pasif dinleme** (seçici şifreleme, "yalnız I-kare") | Saldırgan gri I-kare koyup açık P-kareleri çözer: oyuncular, çizgiler ve yazı görünür. `slicehdr` politikası verinin %0,7'sini şifreleyerek sızıntıyı 0'a indirir. | `key`: **açık** (kenar korelasyonu 0,62). `slicehdr`/`all`: **engellendi** (0,00) | `selective_encryption.py`, `selective_leak.png` |
-| **Trafik / üst veri analizi** | Paket boyutları ve zamanlaması açıktır. Seçici modda hangi slice satırlarının şifreli olduğu (yani kişilerin bulunduğu yükseklik) görünür. | **Kısmen / açık** (D-P) | `roi_encryption.py` yorumları; dolgu (padding) uygulanmadı |
-| **Parça seli** (bellek tüketme DoS) | Birleştirici bekleyen paket sayısını (64) ve süresini (1 sn) sınırlar; sahte parçalar paketi tamamlasa bile AEAD'de reddedilir. Telsiz karıştırma (jamming) kapsam dışıdır. | **Hafifletildi** (yük testi yapılmadı) | `transport/udp.py: Reassembler` |
+| **Trafik / üst veri analizi** | Tam şifrelemede `--pad N` kareleri N baytın katına dolgular (dolgu bayrağı AAD'de). Zamanlama, I-kare periyodu ve seçici moddaki şifreli satır indeksi hâlâ görünür. | **Kısmen** (D-P) | `test_padding_hides_length_and_is_authenticated` |
+| **Parça enjeksiyonu / seli** (hizmet engelleme) | İlk sürümde tek sahte datagram (n = 1) bir kareyi düşürebiliyordu. Artık her parça oturumdan türetilen ayrı anahtarla BLAKE2s-128 MAC taşır; sahte parça birleştiriciye girmez. Birleştirici girdileri (msg_id, parça sayısı) ile anahtarlanır, bellek ve süre sınırlıdır. | **Engellendi** (D-A) | `test_fragment_injection_dos_fixed`, `test_fuzz_reassembler_with_mac` |
+| **El sıkışma seli** (sahte M1 ile CPU tüketme) | Saniyede en fazla `hs_rate` el sıkışma işlenir (jeton kovası); aynı M1'in tekrarı önbellekten yanıtlanır. Sahte kaynak adresli sel meşru İHA'nın el sıkışmasını geciktirebilir (çerez yok). | **Hafifletildi** | `test_udp_handshake_rate_limit` |
+| **Gecikme saldırısı** (paketleri tutup geç iletme) | `--max-age-ms`: el sıkışmada İHA'nın imzalı zamanından ölçülen saat farkına göre, sonradan eklenen gecikme tespit edilir; gecikmiş kare teslim edilmez. | **Engellendi** (sınır içinde) | `test_freshness_rejects_delayed`; demo: 1 sn geciktirilen 10/10 paket reddedildi |
+| **Sahte telemetri** (KLV konum/zaman) | Üst veri paketleri şifrelenir ve video kareleriyle aynı GOP imzasına girer; içeriden sahte konum imzayla yakalanır, `verified` modda teslim edilmez. | **Engellendi** (`verified`) / **Tespit** (`immediate`) | `test_metadata_signed_and_forgery_detected` |
+| **Aynı şifreli metni farklı içeriğe açtırma** (AES-GCM anahtar bağlayıcı değil) | GOP imzası şifreli paketin yanında düz metnin özetini de bağlar. | **Engellendi** | `test_signature_binds_plaintext` |
 
 ### 2.3 Özet
 
@@ -83,16 +87,41 @@ edildi. Referans koşu: 60/60 kare kabul, 6/6 GOP tam doğrulandı. Testler `tes
 **Ödünleşim:** `verified` modda imza paketi kaybolan GOP'un kareleri (AEAD ile doğrulanmış olsalar da) teslim edilmez
 (%10 kayıpta gösterilen 36/56). Bu yüzden `verified` mod `--protect key` (imzayı çift gönder) ile birlikte kullanılmalı.
 
-### 2.5 Kalan sınırlamalar
+### 2.5 İkinci tur sertleştirme (kapatılan açıklar)
 
-1. **Üst veri sızıntısı** (boyut, zamanlama, seçici indeks). Öneri: sabit boyutlu dolgu.
-2. **Anahtar dağıtımı / PKI** kapsam dışı. Kimlik açık anahtarlarının önceden yüklendiği varsayılır; uzun dönemli
-   gizli anahtar çalınırsa gelecekteki oturumlarda MITM mümkün olur (geçmiş oturumlar ileri gizlilikle korunur).
-3. **İçeriden saldırgan tekrar penceresini ileri itebilir:** oturum anahtarını bilen biri çok yüksek sıra numaralı
-   geçerli paketlerle pencereyi kaydırıp meşru paketleri "tekrar" olarak reddettirebilir (hizmet engelleme).
-   Bu saldırı sahte kare kabulüne yol açmaz: o paketler imzasız kalır ve alarm üretir.
-4. **Kayıplı kanalda imza alarmı:** imza paketi gerçekten kaybolduğunda da alarm verilir (%10 kayıpta 1 olay).
-   Bu saldırıdan ayırt edilemez; `--protect key` yanlış alarmları azaltır.
+| Önceki açık | Çözüm | Kanıt |
+|---|---|---|
+| Parça enjeksiyonuyla hizmet engelleme | Parça başına BLAKE2s MAC (ayrı alt anahtar) | `test_fragment_injection_dos_fixed` |
+| El sıkışmada transcript bağlama ve anahtar onayı yok | El sıkışma v2 (SIGMA/TLS 1.3 tarzı, 3 mesaj) | `test_handshake_*` |
+| PKI / iptal yok | CA sertifikası + imzalı iptal listesi (`gen_keys.py`, `revoke.py`) | `test_revoked_drone_rejected`, `test_cert_checks` |
+| Kimlik anahtarları diskte açık | Parolalı PKCS#8 (`UAVSEC_KEY_PASS`) | `test_encrypted_private_key` |
+| Oturum içi anahtar yenileme yok | Her 2^16 pakette tek yönlü HKDF ratchet; eski anahtarlar silinir | `test_rekey_*` |
+| ML-KEM iletime bağlı değildi | UDP el sıkışması varsayılan olarak hibrit; düşürme reddi | `test_handshake_pq_downgrade_rejected` |
+| İmzalar yalnız klasik | GOP imzası Ed25519 + ML-DSA-65 hibrit; hibrit zorunluyken Ed25519-tek imza reddedilir | `test_hybrid_mldsa_signature_and_downgrade` |
+| AES-GCM anahtar bağlayıcı değil | İmzaya düz metin özeti | `test_signature_binds_plaintext` |
+| Tazelik kontrolü yok | `--max-age-ms` + el sıkışmada saat farkı | `test_freshness_rejects_delayed` |
+| Telemetri korunmuyordu | KLV (MISB ST 0601 alt kümesi) imzalı üst veri | `test_metadata_signed_and_forgery_detected` |
+| El sıkışma seli | Jeton kovası hız sınırı | `test_udp_handshake_rate_limit` |
+| İçeriden pencere kaydırma | Seq sıçrama sınırı (2^15) + 8 ardışık paketle yeniden senkron | `test_seq_jump_rejected_then_resync` |
+| Trafik analizi (boyut) | `--pad` dolgusu | `test_padding_hides_length_and_is_authenticated` |
+| FEC iletime bağlı değildi | `--protect fec` | `test_udp_fec_reduces_loss` |
+| Ayrıştırıcılar sınanmamıştı | Bulanıklaştırma testleri (2.800+ rastgele girdi) | `test_fuzz.py` |
+
+### 2.6 Kalan sınırlamalar
+
+1. **Donanım güvenliği yok:** gizli anahtarlar parolalı dosyada; TPM / secure element / HSM kullanılmıyor.
+2. **El sıkışma kimlik imzaları yalnız Ed25519** (GOP imzaları hibrit). Aktif bir kuantum saldırganı el sıkışma
+   anında kimlik taklidi yapabilir; "şimdi kaydet, sonra çöz" saldırısı ML-KEM ile engellendi.
+3. **Çerez (stateless cookie) yok:** sahte kaynak adresli M1 seli hız sınırını doldurup meşru İHA'yı geciktirebilir.
+4. **Üst veri sızıntısı:** paket zamanlaması, I-kare periyodu, seçici moddaki şifreli satır indeksi görünür;
+   sabit bit hızı (CBR) uygulanmadı.
+5. **Tazelik kontrolü el sıkışmadaki gecikmeyi referans alır:** el sıkışma sırasında gecikme saldırısı yapan
+   saldırgan referansı kaydırabilir; saat kayması uzun görevlerde birikir. Kesin çözüm: güvenilir zaman (GPS/PTP).
+6. **İçeriden saldırgan (oturum anahtarlı)** sıçrama sınırı içinde hizmet engelleme yapabilir; sahte kare kabulü yoktur.
+7. **Kayıplı kanalda imza alarmı** gerçek kayıpta da çalar (saldırıdan ayırt edilemez); `--protect key|fec` azaltır.
+8. **Biçimsel doğrulama yok:** el sıkışma Tamarin/ProVerif ile modellenmedi; protokol hâlâ özgün bir tasarım
+   (SRTP/DTLS gibi standartların yerine geçmez).
+9. **Kapsam dışı:** kontrol kanalı (MAVLink), GPS sahteleme, telsiz karıştırma, gerçek telsiz ve gömülü donanım testleri.
 
 ## 3. Kaynakça (IEEE biçimi)
 

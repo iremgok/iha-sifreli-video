@@ -1,7 +1,7 @@
 """Yer Kontrol İstasyonu: UDP'den gelen şifreli videoyu doğrular, çözer, gösterir/kaydeder.
 
   python scripts/udp_receiver.py --port 5600 --show
-  python scripts/udp_receiver.py --save results/received.mp4
+  python scripts/udp_receiver.py --save results/received.mp4 --delivery verified --max-age-ms 500
 """
 import argparse
 import statistics
@@ -12,8 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import cv2  # noqa: E402
 
-from uavsec.crypto.keys import load_private, load_public  # noqa: E402
+from uavsec.keystore import load_material  # noqa: E402
 from uavsec.transport.udp import UdpReceiver  # noqa: E402
+from uavsec.video import klv  # noqa: E402
 from uavsec.video.codec import AutoDecoder  # noqa: E402
 
 
@@ -27,15 +28,21 @@ def main():
     ap.add_argument("--save", default=None)
     ap.add_argument("--idle", type=float, default=5.0, help="bu kadar saniye veri gelmezse dur")
     ap.add_argument("--delivery", default="immediate", choices=["immediate", "verified"],
-                    help="verified: yalnız Ed25519 imzası doğrulanmış kareleri göster (adli mod, ≈1 sn gecikme)")
+                    help="verified: yalnız İHA imzası doğrulanmış kareleri göster (adli mod, ≈1 sn gecikme)")
+    ap.add_argument("--max-age-ms", type=float, default=None,
+                    help="el sıkışmadakinin üzerine bu kadar ms'den fazla gecikmiş kareyi gösterme (gecikme saldırısı)")
+    ap.add_argument("--allow-classic", action="store_true", help="ML-KEM'siz (klasik) el sıkışmayı kabul et")
     a = ap.parse_args()
 
-    k = Path(a.keys)
-    r = UdpReceiver(load_private(k / "gcs.key"), load_public(k / "drone.pub"), a.port, a.host, a.alg,
-                    delivery=a.delivery)
-    print(f"{a.host}:{r.port} dinleniyor ({a.delivery} teslim), İHA bekleniyor ...")
-    keys = r.handshake()
-    print(f"Oturum kuruldu: {keys.session_id.hex()}  İHA={r.peer[0]}:{r.peer[1]}")
+    m = load_material(a.keys, "gcs")
+    r = UdpReceiver(m.identity, m.trust, a.port, a.host, a.alg, delivery=a.delivery, cert=m.cert,
+                    require_pq=not a.allow_classic, max_age_ms=a.max_age_ms)
+    print(f"{a.host}:{r.port} dinleniyor ({a.delivery} teslim, güven={m.mode}"
+          f"{f', iptal edilen {m.revoked}' if m.mode == 'ca' else ''}), İHA bekleniyor ...")
+    res = r.handshake(on_reject=lambda src, err: print(f"  REDDEDİLDİ {src[0]}:{src[1]} — {err}"))
+    print(f"Oturum kuruldu: {res.keys.session_id.hex()}  İHA={r.peer[0]}:{r.peer[1]}  "
+          f"anahtar değişimi={'X25519+ML-KEM-768' if res.pq else 'X25519'}  "
+          f"GOP imzası={'Ed25519 + ML-DSA-65 (zorunlu)' if res.peer_pq_identity else 'Ed25519'}")
 
     writer, n = None, 0
     dec = AutoDecoder()                       # JPEG / H.264 otomatik algılanır
@@ -65,17 +72,23 @@ def main():
     lat = r.latencies_ms
     print("\n--- Özet ---")
     print(f"kabul edilen kare : {s.frames_ok}")
-    print(f"tamamlanamayan    : {r.reasm.expired} (parça kaybı)")
-    print(f"atılan kopya parça: {r.reasm.duplicates} (koruma kopyaları)")
+    print(f"tamamlanamayan    : {r.reasm.expired} (parça kaybı)   FEC ile kurtarılan parça: {r.reasm.fec_recovered}")
+    print(f"geç gelen kopya/parite: {r.reasm.duplicates}   MAC'i geçersiz parça: {r.reasm.bad_mac}")
     if dec.errors:
         print(f"çözülemeyen kare  : {dec.errors} (H.264 hata yayılımı)")
-    print(f"reddedilen        : AEAD={s.rejected_tag} replay={s.rejected_replay} format={s.rejected_format}")
+    print(f"reddedilen        : AEAD={s.rejected_tag} replay={s.rejected_replay} format={s.rejected_format}"
+          f" sıçrama={s.rejected_jump} gecikmiş={s.frames_stale}")
     print(f"GOP imzası        : tam={s.gop_ok} kısmi={s.gop_partial} GEÇERSİZ={s.gop_fail}")
-    print(f"imzayla doğrulanan: {s.frames_signed}/{s.frames_ok} kare")
+    print(f"imzayla doğrulanan: {s.frames_signed}/{s.frames_ok + s.meta_ok} paket (kare + üst veri)")
     print(f"imza alarmı       : {s.sig_alarms} (imzasız kalan kare: {s.frames_unsigned})")
     print(f"sahte kare        : {s.frames_forged}")
     if a.delivery == "verified":
         print(f"teslim edilen     : {s.frames_released} (tutulan: {s.frames_withheld})")
+    if r.metadata:
+        last = klv.decode(r.metadata[-1][1])
+        print(f"KLV telemetri     : {len(r.metadata)} paket; son konum {last['lat']:.5f}, {last['lon']:.5f}, "
+              f"{last['alt_m']:.0f} m, yön {last['heading']:.0f}° (SENTETİK)")
+    print(f"el sıkışma        : reddedilen={r.rejected_handshakes} hız sınırına takılan={r.rate_limited}")
     print(f"oturum BYE ile mi : {'evet' if r.rx.closed else 'hayır (zaman aşımı)'}")
     if lat:
         p95 = sorted(lat)[int(len(lat) * 0.95) - 1]

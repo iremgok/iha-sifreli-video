@@ -145,6 +145,8 @@ def main():
     ap.add_argument("--frames", type=int, default=300)
     ap.add_argument("--gop", type=int, default=30)
     ap.add_argument("--crf", type=int, default=23)
+    ap.add_argument("--preset", default="ultrafast",
+                    help="x264 preset: ultrafast = CAVLC; superfast ve yavaşları = CABAC (slicehdr için daha güçlü)")
     ap.add_argument("--k", type=int, default=32, help="slicehdr: slice başına şifrelenen bayt")
     ap.add_argument("--alg", default="aes-gcm", choices=["aes-gcm", "chacha20"])
     ap.add_argument("--reps", type=int, default=5)
@@ -156,12 +158,12 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     imgs = list(frames(a.video, limit=a.frames))
     h, w = imgs[0].shape[:2]
-    enc = make_encoder("h264", width=w, height=h, gop=a.gop, crf=a.crf)
+    enc = make_encoder("h264", width=w, height=h, gop=a.gop, crf=a.crf, preset=a.preset)
     encoded = []
     for img in imgs:
         encoded += enc.encode(img)
     encoded += enc.flush()
-    gray_idr = make_gray_idr(w, h, a.gop, a.crf)
+    gray_idr = make_gray_idr(w, h, a.gop, a.crf, a.preset)
     keys = session()
     gray = np.full_like(imgs[0], 128)
     base_ssim = statistics.fmean(ssim_gray(o, gray) for o in imgs)
@@ -186,7 +188,7 @@ def main():
         wr.writerows(rows)
 
     src = Path(a.video).name if a.video else "sentetik video"
-    note = (f"{src}, {w}×{h}, {a.frames} kare, H.264 CRF={a.crf}, GOP={a.gop}, {a.alg.upper()}, "
+    note = (f"{src}, {w}×{h}, {a.frames} kare, H.264 CRF={a.crf} ({a.preset}), GOP={a.gop}, {a.alg.upper()}, "
             f"slicehdr K={a.k} B. Süre: {a.reps} tekrarın en iyisi, tek çekirdek, AES-NI. Kenar korelasyonu: "
             "orijinal ile saldırgan görüntüsünün Sobel kenar haritaları (tüm karelerin ortalaması). "
             f"SSIM tabanı (düz gri görüntü) {base_ssim:.2f}.")

@@ -63,7 +63,9 @@ iha-sifreli-video/
 ├── data/raw/ , data/processed/  # veri seti (git'e eklenmez)
 ├── src/uavsec/
 │   ├── crypto/
-│   │   ├── keys.py              # Ed25519 kimlik, X25519 ECDH, HKDF; hibrit X25519+ML-KEM ✅
+│   │   ├── keys.py              # Ed25519 kimlik, X25519 ECDH, HKDF, alt anahtar, parolalı anahtar ✅
+│   │   ├── handshake.py         # el sıkışma v2: transcript imzası, anahtar onayı, hibrit ML-KEM ✅
+│   │   ├── pki.py               # CA sertifikası, iptal listesi (CRL), güven modelleri ✅
 │   │   ├── pqc.py               # ML-KEM-768 (NIST FIPS 203) — B. Alaka            ✅
 │   │   ├── aead.py              # kare başına AES-GCM / ChaCha20, tam + seçici mod ✅
 │   │   ├── selective.py         # seçici şifreleme politikaları (all/key/slicehdr/none) ✅
@@ -75,10 +77,12 @@ iha-sifreli-video/
 │   │   └── replay.py            # kayan pencere                      ✅
 │   ├── transport/
 │   │   ├── packet.py            # başlık formatı                     ✅
-│   │   ├── udp.py               # el sıkışma, parçalama, UdpSender/UdpReceiver ✅
+│   │   ├── udp.py               # el sıkışma v2, parça MAC'i, FEC, öbek kayıp kanalı, hız sınırı ✅
 │   │   └── fec.py               # XOR ileri hata düzeltme (k veri + 1 parite) — B. Alaka ✅
 │   ├── video/source.py          # dosya/kamera/sentetik, JPEG        ✅
 │   ├── video/codec.py           # JPEG / H.264 kodlayıcı, otomatik çözücü ✅
+│   ├── video/klv.py             # KLV telemetri (MISB ST 0601 alt kümesi) ✅
+│   ├── keystore.py              # anahtar/sertifika/güven modelini keys/'ten yükler ✅
 │   ├── experiments/
 │   │   ├── metrics.py           # entropi, korelasyon, NPCR/UACI, PSNR/SSIM ✅
 │   │   ├── attacks.py           # bitflip, başlık, replay, drop, reorder    ✅
@@ -88,7 +92,8 @@ iha-sifreli-video/
 │   └── pipeline.py              # Sender / Receiver                  ✅
 ├── scripts/
 │   ├── demo.py                  # uçtan uca demo + saldırılar        ✅
-│   ├── gen_keys.py              # İHA / YKİ Ed25519 anahtarları      ✅
+│   ├── gen_keys.py              # CA + İHA/YKİ (Ed25519, ML-DSA-65) + sertifikalar + CRL ✅
+│   ├── revoke.py                # sertifika iptali (ele geçirilen İHA) ✅
 │   ├── udp_sender.py            # İHA: şifrele + gönder              ✅
 │   ├── udp_receiver.py          # YKİ: doğrula + çöz + göster        ✅
 │   ├── analyze_image_crypto.py  # AES vs kaotik görüntü analizi      ✅
@@ -98,7 +103,7 @@ iha-sifreli-video/
 │   ├── run_benchmarks.py        # entropi/korelasyon grafikleri, FEC Monte Carlo — B. Alaka ✅
 │   └── prepare_dataset.py       # kare klasörü → MP4                 ✅
 ├── run_experiments.py           # master deney: diziler × codec × algoritma → master_metrics.csv ✅
-├── tests/                       # 71 test (güvenlik, UDP, codec, koruma, seçici, ROI, metrikler, teslim, PQC, FEC) ✅
+├── tests/                       # 106 test (… + sertleştirme, bulanıklaştırma) ✅
 ├── keys/                        # üretilen anahtarlar (git'e eklenmez)
 ├── notebooks/                   # grafikler / analiz
 ├── results/                     # çıktı görseller, CSV
@@ -129,8 +134,10 @@ Terminal 2 — İHA (`--loss 0.02` ile %2 datagram kaybı benzetimi):
 ```bash
 python scripts/udp_sender.py --host 127.0.0.1 --port 5600 --video data/processed/sample.mp4 --fps 30 --loss 0.02
 ```
-İki bilgisayarda: `--host` alıcının IP'si olur, `keys/` klasöründen İHA'ya `drone.key` + `gcs.pub`,
-YKİ'ye `gcs.key` + `drone.pub` kopyalanır. Wireshark'ta UDP 5600'ü izleyip yükün okunamadığını gösterin.
+İki bilgisayarda: `--host` alıcının IP'si olur. `keys/` klasöründen İHA'ya `drone.key`, `drone.crt`,
+`drone_mldsa.key`, `ca.pub`, `crl.bin`; YKİ'ye `gcs.key`, `gcs.crt`, `ca.pub`, `crl.bin` kopyalanır.
+`ca.key` hiçbir cihaza kopyalanmaz (yalnız sertifika/iptal işlemleri yapılan makinede kalır).
+Wireshark'ta UDP 5600'ü izleyip yükün okunamadığını gösterin.
 
 **Örnek ölçüm (VisDrone, aynı makine, 640×360 JPEG, 30 FPS, %2 datagram kaybı):** 12,7 Mbit/s,
 136/300 kare alındı, alınan karelerin **136/136'sı Ed25519 imzasıyla doğrulandı**, AEAD reddi 0.
@@ -186,30 +193,32 @@ sonra her algoritmayla kare kare şifreler ve çözer. Çıktılar:
 | `enc_ms_mean` / `dec_ms_mean` | Kare başına ortalama şifreleme / çözme süresi (her kare için 5 tekrarın medyanı) |
 | `enc_throughput_mbs` | Kodlanmış kare baytı / toplam şifreleme süresi (MB = 10⁶ bayt) |
 | `overhead_crypto_pct` | Paket başlığı (32 B) + AEAD etiketi (16 B), kare boyutuna oranla |
-| `overhead_net_pct` | Kripto ek yük + datagram başına parça başlığı (14 B) + IPv4/UDP başlığı (28 B) |
+| `overhead_net_pct` | Kripto ek yük + datagram başına parça başlığı (14 B) + parça MAC'i (16 B) + IPv4/UDP başlığı (28 B) |
 | `verified` | Çözülen her kare orijinaliyle birebir aynı mı |
 
-VisDrone val setinin 7 dizisinin ortalaması (640×360, dizi başına 150 kare, Intel, OpenSSL 4.0.2, AES-NI):
+Varsayılan algoritmalar AES-256-GCM ve ChaCha20-Poly1305'tir. AES-128, Grover algoritması altında ≈64 bit
+güvenlik verir; kuantum sonrası hibrit anahtar değişimiyle tutarlı olmak için AES-256 kullanılır.
 
-| Codec | Algoritma | Kare | Şifreleme | Çözme | Şifreleme throughput | Kripto ek yük | Ağ dahil ek yük |
-|---|---|---|---|---|---|---|---|
-| JPEG | AES-128-GCM | 51,4 KB | 0,015 ms | 0,011 ms | 4292 MB/sn | %0,10 | %3,17 |
-| JPEG | ChaCha20-Poly1305 | 51,4 KB | 0,024 ms | 0,020 ms | 2343 MB/sn | %0,10 | %3,17 |
-| H.264 | AES-128-GCM | 22,2 KB | 0,007 ms | 0,008 ms | 3325 MB/sn | %0,24 | %3,37 |
-| H.264 | ChaCha20-Poly1305 | 22,2 KB | 0,011 ms | 0,012 ms | 2006 MB/sn | %0,24 | %3,37 |
+VisDrone val setinin 7 dizisinin ortalaması (dizi başına 150 kare; 720p'de 100 kare; Intel, OpenSSL 4.0.2, AES-NI):
+
+| Çözünürlük | Codec | Algoritma | Kare | Şifreleme | Çözme | Şifreleme throughput | Kripto ek yük | Ağ dahil ek yük |
+|---|---|---|---|---|---|---|---|---|
+| 640×360 | JPEG | AES-256-GCM | 51,4 KB | 0,017 ms | 0,013 ms | 3697 MB/sn | %0,10 | %4,39 |
+| 640×360 | JPEG | ChaCha20-Poly1305 | 51,4 KB | 0,024 ms | 0,019 ms | 2373 MB/sn | %0,10 | %4,39 |
+| 640×360 | H.264 | AES-256-GCM | 22,2 KB | 0,005 ms | 0,006 ms | 4077 MB/sn | %0,24 | %4,63 |
+| 640×360 | H.264 | ChaCha20-Poly1305 | 22,2 KB | 0,009 ms | 0,010 ms | 2403 MB/sn | %0,24 | %4,63 |
+| 1280×720 | H.264 | AES-256-GCM | 56,6 KB | 0,026 ms | 0,015 ms | 2246 MB/sn | %0,10 | %4,40 |
+| 1280×720 | H.264 | ChaCha20-Poly1305 | 56,6 KB | 0,037 ms | 0,023 ms | 1596 MB/sn | %0,10 | %4,40 |
 
 Yorumlar:
-- **AES-NI olan işlemcide AES-128-GCM, ChaCha20'den ≈1,7–1,8 kat hızlı.** ChaCha20 donanım AES desteği
+- **AES-NI olan işlemcide AES-256-GCM, ChaCha20'den ≈1,4–1,7 kat hızlı.** ChaCha20 donanım AES desteği
   olmayan işlemciler (ör. bazı ARM uçuş bilgisayarları) için tasarlandı; orada sıralama tersine dönebilir.
   Bu projede ölçülmedi.
-- **İki algoritma da darboğaz değil.** 30 FPS'te kare başına 33 ms bütçe var, şifreleme 0,01 ms sürüyor
-  (bütçenin ≈ %0,03'ü). Asıl maliyet video kodlamada.
-- **H.264'te MB/sn daha düşük çıkıyor**, çünkü kareler küçük ve her çağrının sabit Python maliyeti öne çıkıyor.
-  Algoritma yavaşladığı için değil.
-- **Kripto ek yükü kare başına sabit 48 bayt.** Bu yüzden küçük H.264 karelerinde oransal olarak daha büyük
-  (%0,24'e karşı %0,10), ama yine de ihmal edilebilir. Asıl ağ ek yükü IP/UDP başlıklarından geliyor (≈ %3).
-- AES-128 ve AES-256 aynı HKDF oturum anahtarından türetiliyor (AES-128 için ilk 16 bayt). İkisi de karşılaştırılabilir:
-  `--algs aes-128-gcm,aes-256-gcm,chacha20`.
+- **İki algoritma da darboğaz değil.** 30 FPS'te kare başına 33 ms bütçe var; 720p'de bile şifreleme 0,03 ms
+  (bütçenin ≈ %0,1'i). Asıl maliyet video kodlamada.
+- **Kripto ek yükü kare başına sabit 48 bayt.** Asıl ağ ek yükü IP/UDP başlıkları ve parça MAC'lerinden geliyor (≈ %4,5).
+- AES-128 de ölçülebilir: `--algs aes-128-gcm,aes-256-gcm,chacha20`. `--size 1280x720` ile 720p ölçümü:
+  `results/master_metrics_720p.csv`.
 
 ### Gelişmiş kriptografik analiz (`experiments/crypto_metrics.py`)
 
@@ -278,46 +287,51 @@ Yorumlar (raporun tartışma bölümü):
 ```bash
 python scripts/loss_sweep.py --video data/processed/sample.mp4 --seeds 5
 ```
-Senaryolar (`--scenarios`): `jpeg`, `h264`, `h264+key`, `h264+all` (varsayılan: dördü birden).
+Senaryolar (`--scenarios`): `jpeg`, `h264`, `h264+key`, `h264+all`, `h264+fec` (varsayılan: beşi birden).
+Kayıp modeli: `--loss-model bernoulli|gilbert --burst L`, kopyaları zamana yaymak için `--interleave`.
 Üretilenler: `results/loss_sweep.csv`, `results/loss_sweep.png` (3 panel: teslim, izlenebilirlik, bant genişliği),
 `results/signature_design.png` (imza tasarımı karşılaştırması). VisDrone sonuçları (3 tohum ortalaması):
 
 **Bozulmadan izlenemeyen kare (%)** — hata yayılımı dahil*:
 
-| Datagram kaybı | JPEG (12,9 Mbit/s) | H.264 (5,2) | H.264 + I-kare/imza ×2 (5,8) | H.264 + tümü ×2 (10,5) |
-|---|---|---|---|---|
-| %0,5 | %18 | %70 | %59 | **%2** |
-| %1 | %34 | %94 | %80 | **%2** |
-| %2 | %57 | %96 | %87 | **%12** |
-| %5 | %87 | %100 | %93 | **%37** |
-| %10 | %98 | %100 | %97 | %83 |
+| Datagram kaybı | JPEG (13,1 Mbit/s) | H.264 (5,3) | H.264 + I-kare/imza ×2 (5,8) | H.264 + tümü ×2 (10,6) | H.264 + XOR-FEC (6,8) |
+|---|---|---|---|---|---|
+| %0,5 | %18 | %73 | %57 | %1 | **%0** |
+| %1 | %34 | %93 | %79 | **%6** | %7 |
+| %2 | %57 | %96 | %86 | **%13** | %31 |
+| %5 | %86 | %99 | %94 | **%52** | %81 |
+| %10 | %98 | %100 | %97 | %88 | %97 |
 
-**I-kare kaybı (%):** H.264'te %1 kayıpta %53, %5'te %100. `key` korumasıyla %5 kayba kadar **%0**, %10'da %30.
+(Parça MAC'li ikinci tur ölçümü; 5 senaryo × 8 kayıp oranı × 3 tohum = 120 UDP oturumu.)
 
-**İmzayla doğrulanan alınan kare (%):** H.264'te %1–%10 kayıpta %92–97. İmza 2 kez gönderilince
-(`key`/`all`) %10 kayba kadar %98–100.
+**I-kare kaybı (%):** H.264'te %1 kayıpta %57, %5'te %90. `key` korumasıyla %5'te %13, %10'da %43.
+
+**İmzayla doğrulanan alınan kare (%):** H.264'te %1–%10 kayıpta %85–90 (imza paketi kaybolan GOP'lar imzasız kalır).
+İmza 2 kez gönderilince (`key`/`all`) veya FEC ile %10 kayba kadar %100.
 
 \* Hata yayılımı modeli: bir P-kare kaybolursa sonraki I-kareye kadar tüm kareler bozuk sayılır
 (`video/codec.py: clean_frames`). Bu katı bir üst sınırdır; gerçek çözücüler hatayı kısmen gizler.
-Kayıp benzetimi bağımsızdır (burst değil) ve kopyalar art arda gönderilir. Gerçek telsizde ani kayıplara
-karşı kopyalar zamanda aralıklı gönderilmeli (interleaving). Uçtan uca gecikme tüm koşularda ort. 0,7–1,4 ms (loopback).
+Bu tablo bağımsız kayıp modeliyledir; öbek kayıp ve zamana yayılmış kopya sonuçları
+"Güvenlik sertleştirmeleri" bölümündeki tabloda (`results/gilbert*/`).
 
 Yorumlar (raporun tartışma bölümü):
 - **Ölçülen kayıp teorik `1-(1-p^c)^k` ile örtüşüyor** (k = parça sayısı, c = kopya sayısı).
 - **H.264 ikilemi:** H.264 2,5 kat daha az bant genişliği kullanıyor ve yarı yarıya daha az kare kaybediyor.
   Ama P-kareler birbirine bağımlı olduğu için izlenebilir kare oranı JPEG'den **kötü**.
 - **Yalnız I-kareyi korumak yetmiyor (ölçülmüş bulgu):** `key` koruması I-kare kaybını %5 kayba kadar sıfırlıyor
-  ve maliyeti yalnızca +%10. Ama izlenebilirliği az iyileştiriyor (%1 kayıpta %94 → %80). Çünkü bozulmanın
+  ve maliyeti yalnızca +%10. Ama izlenebilirliği az iyileştiriyor (%1 kayıpta %93 → %79). Çünkü bozulmanın
   asıl kaynağı bir GOP'taki 29 P-kareden herhangi birinin kaybı. I-kare koruması bir sonraki GOP'un
   temiz başlamasını garanti ediyor; ancak GOP içindeki P-kare kaybı yine sonraki tüm kareleri bozuyor.
-- **Her şeyi korumak (`all`) en iyi sonuç:** H.264 + tümü ×2, JPEG'den **daha az** bant genişliğiyle (10,5'e karşı
-  12,9 Mbit/s) %1 kayıpta izlenemeyen kareyi %34'ten %2'ye indiriyor. Yani aynı bant bütçesinde
+- **Her şeyi korumak (`all`) en iyi sonuç:** H.264 + tümü ×2, JPEG'den **daha az** bant genişliğiyle (10,6'ya karşı
+  13,1 Mbit/s) %1 kayıpta izlenemeyen kareyi %34'ten %6'ya indiriyor. Yani aynı bant bütçesinde
   "verimli sıkıştırma + tekrar" stratejisi, "sıkıştırmasız bağımsız kare" stratejisinden üstün.
-- **Daha da iyi olabilir:** kısa GOP (ör. 10) / intra-refresh, kopya yerine XOR/Reed-Solomon FEC (daha az ek yük),
-  NACK ile yeniden gönderim (gecikme pahasına).
+- **XOR-FEC dörtte bir maliyetle aynı noktaya yakın:** %1 kayıpta %7 (ek yük %28). Kayıp arttıkça bir bloğa
+  iki kayıp düşme olasılığı artar ve FEC geride kalır (%5'te %81). Öbek kayıpta bu fark büyür.
+- **Daha da iyi olabilir:** kısa GOP (ör. 10) / intra-refresh, Reed-Solomon FEC (blok başına birden fazla
+  kayıp), NACK ile yeniden gönderim (gecikme pahasına).
 - **İmza tasarımı:** Tek kök özet %0,5 kayıpta çöküyor. Kare başı özet listesi + imzanın 2 kez gönderilmesi
   %10 kayba kadar alınan karelerin ≥%98'ini imzayla doğruluyor.
-- **Hiçbir koşuda (96 koşu) AEAD reddi veya geçersiz imza oluşmadı.** Kayıp, sahte bir karenin kabul edilmesine yol açmıyor.
+- **Hiçbir koşuda (120 koşu) AEAD reddi veya geçersiz imza oluşmadı.** Kayıp, sahte bir karenin kabul edilmesine yol açmıyor.
 
 ### Deney: seçici şifreleme
 
@@ -457,6 +471,54 @@ Merge sırasında yapılan düzeltmeler:
   kaybını hesaba katmıyordu. Kopya ×2 karşılaştırması eklendi, VisDrone karesi ve rastgele anahtar kullanılıyor.
 - Üretilmiş `results/*.png|csv` dosyaları ve bunları depoya alan `.gitignore` değişikliği merge'e alınmadı (scriptle yeniden üretilebilir).
 
+### Güvenlik sertleştirmeleri (ikinci tur)
+
+Sunum hazırlığındaki analizde (`docs/rapor/eksikler_ve_olasi_sorular.md`) bulunan eksikler kod üzerinden kapatıldı.
+Hepsi `tests/test_hardening.py` (29 test) ve `tests/test_fuzz.py` (6 test, 2.800'den fazla rastgele girdi) ile sınandı.
+
+| Konu | Ne yapıldı | Nerede / nasıl kullanılır |
+|---|---|---|
+| El sıkışma | **v2:** 3 mesaj (SIGMA / TLS 1.3 tarzı). İmzalar tüm transcript'i kapsar, HMAC ile anahtar onayı var. Saat farkı ölçülür. | `crypto/handshake.py`; UDP varsayılanı |
+| Kuantum sonrası | X25519 + **ML-KEM-768** hibriti varsayılan. ML-KEM'siz el sıkışma reddedilir (düşürme koruması). GOP imzası **Ed25519 + ML-DSA-65** hibrit; hibrit zorunluyken yalnız Ed25519 imza reddedilir. | `--no-pq`, `--no-pq-sign`, `--allow-classic` |
+| PKI | CA imzalı sertifikalar (rol, süre, seri, İHA'nın ML-DSA anahtarı) ve CA imzalı **iptal listesi** | `gen_keys.py`, `revoke.py --serial N` |
+| Anahtar saklama | Gizli anahtarlar **parolalı PKCS#8** | `UAVSEC_KEY_PASS` ortam değişkeni |
+| Anahtar yenileme | Her 2¹⁶ pakette tek yönlü HKDF ratchet; eski anahtarlar silinir (oturum içi ileri gizlilik) | `FrameCipher(rekey_bits=16)` |
+| Parça bütünlüğü | Her UDP parçası, ayrı bir alt anahtarla **BLAKE2s-128 MAC** taşır. Tek sahte datagramla kare düşürme açığı kapandı | `transport/udp.py` |
+| Anahtar bağlayıcılık | GOP imzası şifreli paketin yanında **düz metnin özetini** de bağlar (AES-GCM'in "invisible salamanders" zaafına karşı) | `auth/signer.py` |
+| Tazelik | Gecikmiş kare/üst veri reddedilir. Referans, el sıkışmada ölçülen saat farkı | `--max-age-ms 500`, `demo.py --attack delay` |
+| Telemetri | **KLV** (MISB ST 0601 alt kümesi: zaman, enlem, boylam, irtifa, yön) şifreli ve videoyla aynı imzada | `--klv`, `demo.py --attack forgemeta` |
+| Hizmet engelleme | El sıkışma hız sınırı (jeton kovası). Seq sıçrama sınırı (2¹⁵) ve 8 ardışık paketle yeniden senkron | `UdpReceiver(hs_rate=…)` |
+| Trafik analizi | Tam şifrelemede kareleri sabit blok boyutuna **dolgulama** (bayrak AAD'de) | `--pad 4096` |
+| Kayba dayanıklılık | **XOR-FEC** iletime bağlandı. Öbek kayıp modeli (Gilbert–Elliott) ve zamana yayılmış kopyalar eklendi | `--protect fec`, `--loss-model gilbert`, `--interleave` |
+| Seçici şifreleme | CABAC'lı x264 ayarıyla ölçüm | `selective_encryption.py --preset superfast` |
+| Bulanıklaştırma | Paket, seçici indeks, birleştirici, el sıkışma, sertifika ve KLV ayrıştırıcılarına mutasyonlu girdi | `tests/test_fuzz.py` |
+
+Uçtan uca örnek (CA modu, %2 kayıp, FEC, KLV, adli teslim):
+```bash
+python scripts/gen_keys.py --out keys
+python scripts/udp_receiver.py --port 5600 --delivery verified --max-age-ms 500
+python scripts/udp_sender.py --port 5600 --video data/processed/sample.mp4 --codec h264 --loss 0.02 --protect fec --klv
+```
+Ölçülen: 293/300 kare teslim edildi, **FEC 95 parçayı kurtardı**, kare ve üst veri dahil 593/593 paket hibrit imzayla
+doğrulandı, 300 KLV paketi geldi. İHA tarafında şifreleme + imzalama + gönderim kare başına ort. 2,7 ms
+(ML-DSA imzası GOP başına ≈ 1,8 ms).
+
+**Kayba dayanıklılık: bağımsız ve öbek kayıp** (VisDrone H.264, 300 kare, 3 tohum; "bozuk" = hata yayılımı dahil izlenemeyen kare):
+
+| Senaryo | Bant | %1 bağımsız | %5 bağımsız | %1 öbek (L = 4) | %5 öbek (L = 4) |
+|---|---|---|---|---|---|
+| H.264 korumasız | 5,3 Mbit/s | %93 | %99 | %60 | %95 |
+| H.264 + XOR-FEC k=4 | 6,8 Mbit/s | **%7** | %81 | %45 | %87 |
+| H.264 + tümü ×2 | 10,6 Mbit/s | %6 | %52 | %4 | %37 |
+| H.264 + tümü ×2, zamana yayılmış | 10,6 Mbit/s | — | — | **%0,8** | **%26** |
+
+- **Bağımsız kayıpta** FEC, %1 kayıpta kopya ×2'nin neredeyse aynısını dörtte bir ek maliyetle sağlıyor.
+- **Öbek kayıpta** (gerçek telsize daha yakın) FEC çöküyor, çünkü bir bloğa birden fazla kayıp düşüyor. Zamana
+  yayılmış kopyalar en iyi sonucu veriyor.
+- Sonuç: kanal modeli bilinmeden "en iyi koruma" seçilemez. Gerçek telsizde öbek uzunluğu ölçülmeli.
+- Seçici şifreleme CABAC ile (`--preset superfast`): `slicehdr` verinin %1,3'ünü şifreliyor, kenar sızıntısı 0,000;
+  yalnız I-kare 0,535. CABAC aritmetik kodlama olduğu için CAVLC'deki yeniden senkronizasyon kaygısı pratikte ortadan kalkıyor.
+
 ### Teslim modları: canlı ve adli (`--delivery`)
 
 ```bash
@@ -473,6 +535,9 @@ python scripts/demo.py --video data/processed/sample.mp4 --codec h264 --attack d
 Her iki modda da imza paketleri gelmezse **olay bazlı imza alarmı** verilir (`[alarm]` satırı, `stats.sig_alarms`).
 Yeni saldırılar: `--attack forge` (oturum anahtarını bilen içeriden sahte kare) ve `--attack dropsig` (imza paketlerini silme).
 `verified` modu kayıplı kanalda `--protect key` ile kullanın; imza paketi kaybolan GOP'un kareleri teslim edilmez.
+
+**Sunuma hazırlık:** Eksikler, proje içi tutarsızlıklar ve olası hoca soruları için bkz.
+[docs/rapor/eksikler_ve_olasi_sorular.md](docs/rapor/eksikler_ve_olasi_sorular.md).
 
 **Güvenlik analizi:** Saldırı matrisi (her satır testlerle ve canlı çalıştırmayla doğrulandı), kapatılan açıklar,
 bilinen sınırlamalar ve doğrulanmış kaynakça için bkz. [docs/rapor/guvenlik_analizi.md](docs/rapor/guvenlik_analizi.md).

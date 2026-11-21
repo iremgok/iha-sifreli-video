@@ -9,6 +9,8 @@ FLAG_SIG = 0x02
 FLAG_KEYFRAME = 0x04
 FLAG_BYE = 0x08      # kimliği doğrulanmış oturum sonu (sahte "kapat" mesajı engellenir)
 FLAG_PARTIAL = 0x10  # seçici şifreleme: yalnız belirtilen bölgeler şifreli, tamamı doğrulanmış
+FLAG_PADDED = 0x20   # düz metin sabit blok boyutuna dolgulanmış (trafik analizine karşı)
+FLAG_META = 0x40     # video değil üst veri (KLV telemetri); GOP imzasına dahildir
 
 # magic(2) ver(1) flags(1) session_id(8) seq(8) ts_us(8) payload_len(4) = 32 bayt
 HDR = struct.Struct("!2sBB8sQQI")
