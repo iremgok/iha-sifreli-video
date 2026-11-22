@@ -32,7 +32,7 @@ import numpy as np  # noqa: E402
 from uavsec.crypto.aead import TAG_LEN  # noqa: E402
 from uavsec.crypto.keys import new_identity  # noqa: E402
 from uavsec.transport.packet import HDR  # noqa: E402
-from uavsec.transport.udp import CHUNK, FRAG, PROTECT, UdpReceiver, UdpSender  # noqa: E402
+from uavsec.transport.udp import CHUNK, FRAG_OVERHEAD, PROTECT, UdpReceiver, UdpSender  # noqa: E402
 from uavsec.video.codec import clean_frames, make_encoder  # noqa: E402
 from uavsec.video.source import frames  # noqa: E402
 
@@ -43,10 +43,11 @@ STYLE = {  # senaryo: (renk, işaret, etiket)
     "h264": ("#eb6834", "s", "H.264"),
     "h264+key": ("#1baf7a", "^", "H.264 + I-kare/imza ×2"),
     "h264+all": ("#eda100", "D", "H.264 + tümü ×2"),
-    "jpeg+key": ("#e87ba4", "v", "JPEG + imza ×2"),
+    "h264+fec": ("#e87ba4", "v", "H.264 + XOR-FEC k=4"),
+    "jpeg+key": ("#6250d6", "<", "JPEG + imza ×2"),
     "jpeg+all": ("#008300", "P", "JPEG + tümü ×2"),
 }
-SIG_LEN_EST = 16 + 30 * 32 + 64  # GOP imza yükü (bant genişliği tahmini için)
+SIG_LEN_EST = 17 + 30 * 32 + 64  # GOP imza yükü, Ed25519 (bant genişliği tahmini için)
 
 
 def parse_scenario(s: str) -> tuple[str, str]:
@@ -63,7 +64,8 @@ def encode_all(codec: str, imgs, gop: int, fps: int, quality: int, crf: int) -> 
     return out + enc.flush()
 
 
-def run_once(encoded, loss: float, seed: int, gop: int, fps: float, protect: str) -> dict:
+def run_once(encoded, loss: float, seed: int, gop: int, fps: float, protect: str,
+             loss_model: str = "bernoulli", burst: float = 4.0, interleave: bool = False) -> dict:
     drone, gcs = new_identity(), new_identity()
     r = UdpReceiver(gcs, drone.public_key(), port=0, host="127.0.0.1")
     got = []
@@ -75,7 +77,7 @@ def run_once(encoded, loss: float, seed: int, gop: int, fps: float, protect: str
     t = threading.Thread(target=rx)
     t.start()
     s = UdpSender(("127.0.0.1", r.port), drone, gcs.public_key(), gop_size=gop, loss=loss,
-                  seed=seed, protect=protect)
+                  seed=seed, protect=protect, loss_model=loss_model, burst=burst, interleave=interleave)
     s.handshake()
     period, t_next = 1.0 / fps, time.perf_counter()
     for data, key in encoded:
@@ -102,24 +104,38 @@ def run_once(encoded, loss: float, seed: int, gop: int, fps: float, protect: str
         "new_frames_signed_pct": st.frames_signed / max(st.frames_ok, 1) * 100,
         "lat_mean_ms": statistics.fmean(lat),
         "lat_p95_ms": lat[max(0, math.ceil(len(lat) * 0.95) - 1)],
+        "fec_recovered": r.reasm.fec_recovered,
         "aead_rejects": st.rejected_tag,
         "gop_invalid": st.gop_fail,
     }
 
 
+def _frame_loss_theory(k: int, c: int, fec_k: int, p: float) -> float:
+    """Bağımsız kayıpta bir karenin kaybolma olasılığı. Kopya: parça ancak c kopyasının hepsi
+    kaybolursa kaybolur. FEC: m veri + 1 parite bloğunda en fazla 1 kayıp kurtarılır."""
+    if fec_k:
+        ok = 1.0
+        for b in range(0, k, fec_k):
+            m = min(fec_k, k - b)
+            ok *= (1 - p) ** (m + 1) + (m + 1) * p * (1 - p) ** m
+        return 1 - ok
+    return 1 - (1 - p ** c) ** k
+
+
 def scenario_info(encoded, protect: str, gop: int, losses) -> dict:
-    p_c, k_c, s_c = PROTECT[protect]
+    p_c, k_c, s_c, fec_k = PROTECT[protect]
     sizes = [len(d) + HDR.size + TAG_LEN for d, _ in encoded]
     ks = [math.ceil(sz / CHUNK) for sz in sizes]
     cs = [k_c if key else p_c for _, key in encoded]
-    wire = sum((sz + k * FRAG.size) * c for sz, k, c in zip(sizes, ks, cs))
-    wire += (len(encoded) // gop) * (SIG_LEN_EST + HDR.size + TAG_LEN + FRAG.size) * s_c
+    par = [math.ceil(k / fec_k) if fec_k else 0 for k in ks]
+    wire = sum((sz + k * FRAG_OVERHEAD) * c + q * (CHUNK + FRAG_OVERHEAD + 2)
+               for sz, k, c, q in zip(sizes, ks, cs, par))
+    wire += (len(encoded) // gop) * (SIG_LEN_EST + HDR.size + TAG_LEN + FRAG_OVERHEAD) * (2 if fec_k else s_c)
     return {
         "kb": statistics.fmean(sizes) / 1024,
-        "dgrams": statistics.fmean(k * c for k, c in zip(ks, cs)),
+        "dgrams": statistics.fmean(k * c + q for k, c, q in zip(ks, cs, par)),
         "mbps": wire * 8 * 30 / len(sizes) / 1e6,
-        # bir kare, parçalarının her biri için en az bir kopya ulaşırsa tamamlanır
-        "theory": {p: statistics.fmean(1 - (1 - (p / 100) ** c) ** k for k, c in zip(ks, cs)) * 100
+        "theory": {p: statistics.fmean(_frame_loss_theory(k, c, fec_k, p / 100) for k, c in zip(ks, cs)) * 100
                    for p in losses},
     }
 
@@ -204,7 +220,7 @@ def plot_scenarios(rows, info, out, note):
     for xi, v, sc in zip(x, vals, scen):
         ax.annotate(f"{v:.1f}\n≈{info[sc]['dgrams']:.0f} dgram/kare", (xi, v), textcoords="offset points",
                     xytext=(0, 4), ha="center", va="bottom", color=INK2, fontsize=8.5)
-    ax.set_xticks(x, [_style_of(sc)[2].replace(" + ", "\n+ ") for sc in scen], fontsize=8.5)
+    ax.set_xticks(x, [_style_of(sc)[2].replace(" + ", "\n+ ") for sc in scen], fontsize=7)
     ax.set_ylim(0, max(vals) * 1.25)
     ax.set_ylabel("Bant genişliği @30 FPS (Mbit/s)")
     ax.set_title("(c) Bedeli: bant genişliği", loc="left", color=INK, fontsize=11)
@@ -230,7 +246,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", default=None)
     ap.add_argument("--frames", type=int, default=300)
-    ap.add_argument("--scenarios", default="jpeg,h264,h264+key,h264+all")
+    ap.add_argument("--scenarios", default="jpeg,h264,h264+key,h264+all,h264+fec")
+    ap.add_argument("--loss-model", default="bernoulli", choices=["bernoulli", "gilbert"])
+    ap.add_argument("--burst", type=float, default=4.0, help="gilbert: ortalama öbek uzunluğu")
+    ap.add_argument("--interleave", action="store_true", help="kopyaları zamana yay")
     ap.add_argument("--losses", default="0,0.5,1,2,3,5,7.5,10", help="yüzde olarak")
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--gop", type=int, default=30)
@@ -258,7 +277,8 @@ def main():
         for p in losses:
             for seed in range(a.seeds):
                 row = {"scenario": sc, "codec": codec, "protect": protect,
-                       **run_once(encoded, p / 100, seed, a.gop, a.fps, protect)}
+                       **run_once(encoded, p / 100, seed, a.gop, a.fps, protect,
+                                  a.loss_model, a.burst, a.interleave)}
                 rows.append(row)
                 print(f"  kayıp %{p:<4} seed {seed}: teslim edilemeyen %{row['frame_loss_pct']:5.1f}  "
                       f"I-kare kaybı %{row['key_loss_pct']:5.1f}  bozuk dahil %{row['clean_loss_pct']:5.1f}  "
@@ -271,10 +291,12 @@ def main():
 
     src = Path(a.video).name if a.video else "sentetik video"
     h, w_ = imgs[0].shape[:2]
+    loss_desc = ("bağımsız kayıp" if a.loss_model == "bernoulli"
+                 else f"öbek kayıp (Gilbert–Elliott, ort. öbek {a.burst:g} datagram)")
     note = (f"{src}, {w_}×{h}, {a.frames} kare, GOP={a.gop}, JPEG q={a.quality}, H.264 CRF={a.crf} "
-            f"(ultrafast, zerolatency), {a.seeds} tohum, AES-256-GCM, UDP loopback, bağımsız (burst olmayan) "
-            "kayıp. Çizgi: ortalama, bant: min–maks. Bozulmadan izlenebilirlik, bir P-kare kaybını sonraki "
-            "I-kareye kadar yayılmış sayan katı bir modeldir.")
+            f"(ultrafast, zerolatency), {a.seeds} tohum, AES-256-GCM, UDP loopback, parça MAC'i, {loss_desc}"
+            f"{', kopyalar zamana yayılmış' if a.interleave else ''}. Çizgi: ortalama, bant: min–maks. "
+            "Bozulmadan izlenebilirlik, bir P-kare kaybını sonraki I-kareye kadar yayılmış sayan katı bir modeldir.")
     plot_scenarios(rows, info, out / "loss_sweep.png", note)
     plot_signature([r for r in rows if r["scenario"] == scenarios[0]], out / "signature_design.png",
                    f"{_style_of(scenarios[0])[2]}. " + note)

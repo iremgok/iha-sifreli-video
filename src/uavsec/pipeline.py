@@ -10,9 +10,9 @@ from cryptography.exceptions import InvalidTag
 
 from uavsec.auth.replay import ReplayWindow
 from uavsec.auth.signer import INVALID, MISSING, OK, GopSigner, GopVerifier, signed_range
-from uavsec.crypto.aead import FrameCipher
+from uavsec.crypto.aead import REKEY_BITS, FrameCipher
 from uavsec.crypto.selective import POLICIES, regions_for
-from uavsec.transport.packet import FLAG_BYE, FLAG_KEYFRAME, FLAG_SIG, FLAG_VIDEO, Header
+from uavsec.transport.packet import FLAG_BYE, FLAG_KEYFRAME, FLAG_META, FLAG_SIG, FLAG_VIDEO, Header
 
 # İmza paketi, kapsadığı karelerden önce gelirse bu kadar seq boyunca bekletilir.
 SIG_GRACE = 64
@@ -21,18 +21,27 @@ SIG_GRACE = 64
 SIG_DEADLINE = 64
 
 DELIVERY_MODES = ("immediate", "verified")
+# Tekrar penceresinin tepesinden bu kadar ileri seq'li paket (geçerli AEAD olsa bile) reddedilir; aynı
+# yönde art arda RESYNC_RUN paket gelirse meşru bir kesinti sonrası yeniden senkron kabul edilir.
+MAX_SEQ_JUMP = 1 << 15
+RESYNC_RUN = 8
 
 
 class Sender:
     """encrypt: seçici şifreleme politikası (crypto/selective.py: all | key | slicehdr | none).
     Politika ne olursa olsun her bayt AEAD ile doğrulanır ve GOP imzasına girer."""
 
-    def __init__(self, keys, identity, alg="aes-gcm", gop_size=30, encrypt="all"):
+    def __init__(self, keys, identity, alg="aes-gcm", gop_size=30, encrypt="all",
+                 pq_identity=None, pad_to: int | None = None, rekey_bits: int | None = REKEY_BITS):
+        """pq_identity: ML-DSA-65 gizli anahtarı verilirse GOP imzası hibrit (Ed25519 + ML-DSA) olur.
+        pad_to: tam şifrelenen kareleri bu boyutun katına dolgula (trafik analizini zorlaştırır).
+        rekey_bits: her 2^rekey_bits pakette oturum içi anahtar yenileme (None: kapalı)."""
         if encrypt not in POLICIES:
             raise ValueError(encrypt)
-        self.cipher = FrameCipher(keys, alg)
-        self.signer = GopSigner(identity, gop_size)
+        self.cipher = FrameCipher(keys, alg, rekey_bits)
+        self.signer = GopSigner(identity, gop_size, pq_identity)
         self.encrypt = encrypt
+        self.pad_to = pad_to
         self.seq = 0
 
     def _next(self) -> int:
@@ -50,9 +59,21 @@ class Sender:
         flags = FLAG_VIDEO | (FLAG_KEYFRAME if keyframe else 0)
         if isinstance(regions, str):
             regions = regions_for(self.encrypt, frame_bytes, keyframe)
-        pkt = self.cipher.seal(seq, ts, flags, frame_bytes, regions)
+        pkt = self.cipher.seal(seq, ts, flags, frame_bytes, regions,
+                               pad_to=self.pad_to if regions is None else None)
+        return self._signed(seq, ts, pkt, frame_bytes)
+
+    def send_metadata(self, data: bytes) -> list[bytes]:
+        """Üst veri (ör. KLV telemetri: konum, zaman, yönelim) paketi. Şifrelenir ve video kareleriyle
+        aynı GOP imzasına girer: konum/zaman bilgisinin delil değeri korunur."""
+        ts = time.time_ns() // 1000
+        seq = self._next()
+        pkt = self.cipher.seal(seq, ts, FLAG_META, data)
+        return self._signed(seq, ts, pkt, data)
+
+    def _signed(self, seq: int, ts: int, pkt: bytes, plaintext: bytes) -> list[bytes]:
         out = [pkt]
-        sig = self.signer.add(seq, pkt)
+        sig = self.signer.add(seq, pkt, plaintext)
         if sig is not None:
             out.append(self.cipher.seal(self._next(), ts, FLAG_SIG, sig))
         return out
@@ -83,6 +104,9 @@ class Stats:
     frames_unsigned: int = 0  # süresi içinde hiçbir imzayla kapsanmayan kare
     frames_released: int = 0  # verified modda imza doğrulandıktan sonra teslim edilen kare
     frames_withheld: int = 0  # verified modda teslim EDİLMEYEN kare (sahte / imzasız / imza geçersiz)
+    frames_stale: int = 0    # tazelik sınırını aşan (gecikmeli) kare / üst veri
+    rejected_jump: int = 0   # tekrar penceresinden çok ileri seq (içeriden pencere kaydırma girişimi)
+    meta_ok: int = 0         # AEAD'den geçen üst veri paketi
     events: list[str] = field(default_factory=list)
 
 
@@ -99,11 +123,23 @@ class Receiver:
     """
 
     def __init__(self, keys, drone_identity_pub, alg="aes-gcm", window=1024,
-                 delivery: str = "immediate", sig_deadline: int = SIG_DEADLINE):
+                 delivery: str = "immediate", sig_deadline: int = SIG_DEADLINE,
+                 drone_pq_pub=None, max_age_ms: float | None = None, clock_offset_us: int = 0,
+                 max_seq_jump: int = MAX_SEQ_JUMP, rekey_bits: int | None = REKEY_BITS):
+        """drone_pq_pub: İHA'nın ML-DSA-65 açık anahtarı verilirse hibrit GOP imzası zorunlu olur.
+        max_age_ms: kare/üst veri bu kadar ms'den eski ise (gecikme saldırısı) teslim edilmez.
+          Yaş = şimdi − (paket_zamanı + clock_offset_us); clock_offset_us el sıkışmada ölçülür
+          (handshake.HandshakeResult.clock_offset_us), böylece ortak saat gerekmez: el sıkışma
+          anındaki gecikmenin ÜZERİNE eklenen gecikme ölçülür."""
         if delivery not in DELIVERY_MODES:
             raise ValueError(delivery)
-        self.cipher = FrameCipher(keys, alg)
-        self.verifier = GopVerifier(drone_identity_pub)
+        self.cipher = FrameCipher(keys, alg, rekey_bits)
+        self.verifier = GopVerifier(drone_identity_pub, drone_pq_pub)
+        self.max_age_ms = max_age_ms
+        self.clock_offset_us = clock_offset_us
+        self.max_seq_jump = max_seq_jump
+        self._jump_run: list[int] = []
+        self._meta_ready: list[tuple[Header, bytes]] = []
         self.window = ReplayWindow(window)
         self.stats = Stats()
         self.delivery = delivery
@@ -134,6 +170,8 @@ class Receiver:
             self.stats.rejected_format += 1
             self.stats.events.append(f"format hatası: {e}")
             return None
+        if not self._jump_ok(h.seq):
+            return None
         if not self.window.accept(h.seq):          # AEAD'den SONRA
             self.stats.rejected_replay += 1
             self.stats.events.append(f"tekrar saldırısı: seq={h.seq}")
@@ -151,8 +189,14 @@ class Receiver:
                 self._pending.append(pt)
             self._check_deadline()
             return None
-        self.stats.frames_ok += 1
-        self.last_header = h
+        meta = bool(h.flags & FLAG_META)
+        if self.max_age_ms is not None and not self._fresh(h):
+            return None
+        if meta:
+            self.stats.meta_ok += 1
+        else:
+            self.stats.frames_ok += 1
+            self.last_header = h
         if h.seq in self._resolved:
             # GOP'u (bekleme süresi dolduğu için) sonuçlandıktan SONRA gelen kare: artık imzayla
             # doğrulanamaz. Canlı modda gösterilir, verified modda tutulur.
@@ -160,8 +204,11 @@ class Receiver:
             if self.delivery == "verified":
                 self.stats.frames_withheld += 1
                 return None
+            if meta:
+                self._meta_ready.append((h, pt))
+                return None
             return pt
-        self.verifier.add(h.seq, packet)
+        self.verifier.add(h.seq, packet, pt)
         if h.seq not in self._covered:
             self._unsigned.add(h.seq)
         if self.delivery == "verified":
@@ -170,7 +217,46 @@ class Receiver:
             self._pending = [p for p in self._pending if not self._check_sig(p)]
         self._check_deadline()
         self._prune()
-        return pt if self.delivery == "immediate" else None
+        if self.delivery == "immediate":
+            if meta:
+                self._meta_ready.append((h, pt))
+                return None
+            return pt
+        return None
+
+    def _jump_ok(self, seq: int) -> bool:
+        """İçeriden saldırganın (oturum anahtarlı) tekrar penceresini çok ileri itmesini sınırlar."""
+        if self.window.top < 0 or seq <= self.window.top + self.max_seq_jump:
+            self._jump_run = []
+            return True
+        if self._jump_run and seq > self._jump_run[-1]:
+            self._jump_run.append(seq)
+        else:
+            self._jump_run = [seq]
+        if len(self._jump_run) >= RESYNC_RUN:
+            self.stats.events.append(f"büyük seq sıçraması {RESYNC_RUN} ardışık paketle doğrulandı, "
+                                     f"yeniden senkron (seq {seq})")
+            self._jump_run = []
+            return True
+        self.stats.rejected_jump += 1
+        if self.stats.rejected_jump <= 3:
+            self.stats.events.append(f"seq sıçraması reddedildi: {seq} (pencere tepesi {self.window.top})")
+        return False
+
+    def _fresh(self, h: Header) -> bool:
+        age_ms = (time.time_ns() // 1000 - (h.ts_us + self.clock_offset_us)) / 1000
+        if age_ms <= self.max_age_ms:
+            return True
+        self.stats.frames_stale += 1
+        if self.stats.frames_stale <= 3:
+            self.stats.events.append(f"GECİKMİŞ paket (seq {h.seq}, {age_ms:.0f} ms > {self.max_age_ms:.0f} ms):"
+                                     " gecikme saldırısı veya ağ tıkanıklığı")
+        return False
+
+    def pop_meta(self) -> list[tuple[Header, bytes]]:
+        """Üst veri paketleri (immediate: AEAD sonrası; verified: imza doğrulandıktan sonra)."""
+        out, self._meta_ready = self._meta_ready, []
+        return out
 
     def _prune(self) -> None:
         """Takip kümelerini tekrar penceresiyle sınırlı tut (bellek). Pencere dışındaki seq'ler
@@ -241,7 +327,11 @@ class Receiver:
             return
         for s in sorted(seqs):
             item = self._buffer.pop(s, None)
-            if item is not None:
+            if item is None:
+                continue
+            if item[0].flags & FLAG_META:
+                self._meta_ready.append(item)
+            else:
                 self._ready.append(item)
                 self.stats.frames_released += 1
 

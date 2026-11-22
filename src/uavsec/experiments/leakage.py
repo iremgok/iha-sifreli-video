@@ -32,9 +32,9 @@ def _strip_encrypted(body: bytes, regions) -> tuple[bytes, bool]:
     return b"".join(keep), has_slice
 
 
-def make_gray_idr(width: int, height: int, gop: int = 30, crf: int = 23) -> bytes:
+def make_gray_idr(width: int, height: int, gop: int = 30, crf: int = 23, preset: str = "ultrafast") -> bytes:
     from uavsec.video.codec import H264Encoder
-    enc = H264Encoder(width=width, height=height, gop=gop, crf=crf)
+    enc = H264Encoder(width=width, height=height, gop=gop, crf=crf, preset=preset)
     return enc.encode(np.full((height, width, 3), 128, np.uint8))[0][0]
 
 

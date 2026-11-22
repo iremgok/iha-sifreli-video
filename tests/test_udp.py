@@ -2,8 +2,8 @@ import threading
 import time
 
 import pytest
-from cryptography.exceptions import InvalidSignature
 
+from uavsec.crypto.handshake import HandshakeError
 from uavsec.crypto.keys import new_identity
 from uavsec.transport.udp import Reassembler, UdpReceiver, UdpSender, fragment
 from uavsec.video.source import encode_jpeg, frames
@@ -81,5 +81,5 @@ def test_udp_fake_gcs_rejected():
     t = threading.Thread(target=lambda: fake.handshake(timeout=5), daemon=True)
     t.start()
     s = UdpSender(("127.0.0.1", fake.port), drone, gcs.public_key())
-    with pytest.raises(InvalidSignature):
+    with pytest.raises(HandshakeError):
         s.handshake()

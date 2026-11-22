@@ -6,7 +6,7 @@ Her dizi için kareler bir kez kodlanır (JPEG / H.264), sonra her algoritmayla 
   - Throughput (MB/sn, MB = 10^6 bayt): kodlanmış kare baytı / toplam şifreleme süresi
   - Bant genişliği ek yükü (%):
       kripto  = paket başlığı (32 B) + AEAD etiketi (16 B)
-      ağ      = kripto + UDP parça başlığı (14 B) + IPv4/UDP başlığı (28 B), datagram başına
+      ağ      = kripto + UDP parça başlığı (14 B) + parça MAC'i (16 B) + IPv4/UDP başlığı (28 B), datagram başına
   - Doğrulama: çözülen her kare orijinaliyle birebir aynı mı
 
 Çıktılar:
@@ -17,6 +17,9 @@ Kullanım:
   python run_experiments.py
   python run_experiments.py --sequences uav0000086,uav0000117,uav0000339 --frames 200
   python run_experiments.py --algs aes-128-gcm,aes-256-gcm,chacha20 --codecs h264
+
+Varsayılan AES-256-GCM'dir: Grover algoritması AES-128'in kuantum güvenliğini ≈64 bite indirir;
+kuantum sonrası hibrit anahtar değişimiyle tutarlı olmak için AES-256 (≈128 bit) kullanılır.
 
 Notlar:
   - Süreler Python çağrı maliyetini de içerir; küçük karelerde (H.264 P-kare) bu baskındır.
@@ -42,7 +45,7 @@ import cv2  # noqa: E402
 from uavsec.crypto.aead import ALGORITHMS, TAG_LEN, FrameCipher  # noqa: E402
 from uavsec.crypto.keys import derive_session, make_hello, new_identity  # noqa: E402
 from uavsec.transport.packet import FLAG_KEYFRAME, FLAG_VIDEO, HDR  # noqa: E402
-from uavsec.transport.udp import CHUNK, FRAG  # noqa: E402
+from uavsec.transport.udp import CHUNK, FRAG_OVERHEAD  # noqa: E402
 from uavsec.video.codec import make_encoder  # noqa: E402
 
 IP_UDP_HDR = 28  # IPv4 (20) + UDP (8)
@@ -116,7 +119,7 @@ def benchmark(alg: str, encoded, reps: int, warmup: int) -> dict:
     payload = sum(len(d) for d, _ in encoded)
     wire_crypto = sum(len(p) for p in pkts)
     frags = sum(math.ceil(len(p) / CHUNK) for p in pkts)
-    wire_net = wire_crypto + frags * (FRAG.size + IP_UDP_HDR)
+    wire_net = wire_crypto + frags * (FRAG_OVERHEAD + IP_UDP_HDR)
     return {
         "enc_ms_mean": statistics.fmean(enc_med) / 1e6,
         "enc_ms_std": statistics.pstdev(enc_med) / 1e6,
@@ -146,7 +149,7 @@ def main():
     ap.add_argument("--root", default="data/raw/VisDrone2019-VID-val/sequences")
     ap.add_argument("--sequences", default="", help="virgülle ayrılmış isim parçaları (boş: hepsi)")
     ap.add_argument("--min-sequences", type=int, default=3)
-    ap.add_argument("--algs", default="aes-128-gcm,chacha20", help=f"seçenekler: {','.join(ALGORITHMS)}")
+    ap.add_argument("--algs", default="aes-256-gcm,chacha20", help=f"seçenekler: {','.join(ALGORITHMS)}")
     ap.add_argument("--codecs", default="jpeg,h264")
     ap.add_argument("--frames", type=int, default=150, help="dizi başına kare")
     ap.add_argument("--size", default="640x360", help="GENİŞLİKxYÜKSEKLİK veya 'native'")
