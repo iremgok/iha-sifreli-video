@@ -3,6 +3,8 @@
 İHA → Yer Kontrol İstasyonu (YKİ) video akışında **gizlilik, bütünlük, kaynak doğrulama,
 tekrar saldırısı koruması ve inkâr edilemezlik** sağlayan, ölçülebilir bir prototip.
 
+MP4 veya MOV kaydını doğrudan kullanmak için [video hazırlama, segment şifreleme ve ölçüm rehberine](docs/dogrudan_video.md) bak. VisDrone kare dizisiyle çalışan mevcut deneyler de kullanılabilir.
+
 ## 1. Tehdit modeli (raporun ilk bölümü)
 
 | Tehdit | Gerçek örnek | Karşı önlem (bu projede) |
