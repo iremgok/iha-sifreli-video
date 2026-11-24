@@ -4,7 +4,7 @@
   $env:UAVSEC_KEY_PASS = "uzun-bir-parola"; python scripts/gen_keys.py --out keys   (gizli anahtarlar parolalı)
   python scripts/gen_keys.py --out keys --no-ca      (eski sabitlenmiş anahtar modu)
 
-Üretilenler: ca.key/.pub, drone.key/.pub, drone_mldsa.key/.pub (ML-DSA-65), gcs.key/.pub,
+Üretilenler: ca.key/.pub, drone.key/.pub, drone_mldsa.key/.pub, gcs_mldsa.key/.pub (ML-DSA-65), gcs.key/.pub,
 drone.crt, gcs.crt (CA imzalı, --days geçerli), crl.bin (boş, CA imzalı iptal listesi).
 
 Gerçek dağıtımda: drone.* yalnız İHA'da, gcs.* yalnız YKİ'de, ca.key yalnız yetkili (çevrimdışı)
@@ -32,13 +32,16 @@ def main():
     out = Path(a.out)
     pw = passphrase()
 
-    drone, gcs, drone_pq = new_identity(), new_identity(), MLDSA65PrivateKey.generate()
+    drone, gcs = new_identity(), new_identity()
+    drone_pq, gcs_pq = MLDSA65PrivateKey.generate(), MLDSA65PrivateKey.generate()
     save_identity(drone, out / "drone", pw)
     save_identity(gcs, out / "gcs", pw)
     save_identity(drone_pq, out / "drone_mldsa", pw)
+    save_identity(gcs_pq, out / "gcs_mldsa", pw)
     print(f"drone  Ed25519   : {public_bytes(drone).hex()}")
     print(f"gcs    Ed25519   : {public_bytes(gcs).hex()}")
     print(f"drone  ML-DSA-65 : {len(drone_pq.public_key().public_bytes_raw())} B açık anahtar")
+    print(f"gcs    ML-DSA-65 : {len(gcs_pq.public_key().public_bytes_raw())} B açık anahtar")
 
     if a.no_ca:
         for f in ("ca.key", "ca.pub", "drone.crt", "gcs.crt", "crl.bin"):
@@ -49,7 +52,8 @@ def main():
         save_identity(ca, out / "ca", pw)
         (out / "drone.crt").write_bytes(issue_certificate(ca, ROLE_DRONE, "IHA-01", drone.public_key(), 1,
                                                           a.days, drone_pq.public_key()))
-        (out / "gcs.crt").write_bytes(issue_certificate(ca, ROLE_GCS, "YKI-01", gcs.public_key(), 2, a.days))
+        (out / "gcs.crt").write_bytes(issue_certificate(ca, ROLE_GCS, "YKI-01", gcs.public_key(), 2,
+                                                        a.days, gcs_pq.public_key()))
         (out / "crl.bin").write_bytes(issue_crl(ca, []))
         print(f"Mod: CA — sertifikalar {a.days:g} gün geçerli (İHA seri 1, YKİ seri 2), iptal listesi boş")
     print(f"Gizli anahtarlar: {'PAROLALI (PKCS#8)' if pw else 'parolasız — UAVSEC_KEY_PASS ile parola verin'}")

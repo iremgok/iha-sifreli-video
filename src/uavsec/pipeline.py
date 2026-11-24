@@ -101,6 +101,7 @@ class Stats:
     frames_signed: int = 0   # Ed25519 imzasıyla doğrulanmış kare sayısı
     frames_forged: int = 0   # AEAD'den geçtiği halde imzayla uyuşmayan kare (içeriden sahte)
     sig_alarms: int = 0      # "imza gelmedi" alarmı sayısı
+    sig_alarms_selective: int = 0  # alarm sırasında başka paket kaybı yok: imzalar SEÇİCİ düşürülmüş
     frames_unsigned: int = 0  # süresi içinde hiçbir imzayla kapsanmayan kare
     frames_released: int = 0  # verified modda imza doğrulandıktan sonra teslim edilen kare
     frames_withheld: int = 0  # verified modda teslim EDİLMEYEN kare (sahte / imzasız / imza geçersiz)
@@ -154,6 +155,7 @@ class Receiver:
         self._ready: list[tuple[Header, bytes]] = []
         self._gop_seen = 0
         self._alarm: list[int] | None = None     # süren alarm olayı: [ilk_seq, son_seq, kare_sayısı]
+        self._alarm_seqs: set[int] = set()       # alarm olayındaki imzasız (ama gelmiş) seq'ler
         self._last_signed = -1                   # geçerli imzanın kapsadığı en yüksek seq
 
     # ------------------------------------------------------------------ alım
@@ -306,6 +308,7 @@ class Receiver:
                 "(imza paketleri silinmiş/kaybolmuş olabilir)")
         self._alarm[1] = expired[-1]
         self._alarm[2] += len(expired)
+        self._alarm_seqs |= set(expired)
         self._withhold(expired, "imzasız")
         for s in expired:
             self.verifier.discard(s, s)
@@ -313,8 +316,25 @@ class Receiver:
     def _end_alarm(self, why: str) -> None:
         if self._alarm is not None:
             a, b, n = self._alarm
-            self.stats.events.append(f"ALARM kapandı ({why}): seq {a}–{b} arasında {n} kare imzasız")
+            self.stats.events.append(f"ALARM kapandı ({why}): seq {a}–{b} arasında {n} kare imzasız; "
+                                     + self._classify_alarm(a, b))
             self._alarm = None
+            self._alarm_seqs = set()
+
+    def _classify_alarm(self, a: int, b: int) -> str:
+        """Kayıp mı saldırı mı? Alarm aralığında GELMEYEN seq'lere bakılır. İmza paketleri her GOP
+        sonunda tek bir seq kaplar; yalnız onlar silinmişse eksik seq'ler düzenli aralıklıdır
+        (her GOP'ta tam bir tane) ve başka kayıp yoktur: seçici düşürme (saldırı) şüphesi yüksektir.
+        Düzensiz / fazladan eksikler kanal kaybına işaret eder. Bu bir sezgiseldir, kanıt değildir:
+        saldırgan veri paketlerini de düşürerek kanal kaybı gibi görünebilir."""
+        missing = [q for q in range(a, b + 1) if q not in self._alarm_seqs]
+        gaps = {y - x for x, y in zip(missing, missing[1:])}
+        if len(missing) <= 1 or (len(gaps) == 1 and min(gaps) >= 2):
+            self.stats.sig_alarms_selective += 1
+            return ("aralıkta başka paket kaybı YOK — imza paketleri seçici olarak düşürülmüş "
+                    "(saldırı şüphesi yüksek)")
+        return (f"aralıkta {len(missing)} seq eksik (≈ %{100 * len(missing) / (b - a + 1):.1f}) "
+                "— kanal kaybı olabilir")
 
     def _withhold(self, seqs, reason: str) -> None:
         if self.delivery != "verified":

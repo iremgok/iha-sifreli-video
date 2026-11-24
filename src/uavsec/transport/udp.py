@@ -25,8 +25,11 @@ import socket
 import struct
 import time
 
-from uavsec.crypto.handshake import (T2, T3, DroneHandshake, GcsHandshake, HandshakeError,
-                                     message_type)
+import os
+
+from uavsec.crypto.handshake import (COOKIE_LEN, T1, T1_COOKIE, T2, T3, T_COOKIE, DroneHandshake,
+                                     GcsHandshake, HandshakeError, check_cookie, cookie_message,
+                                     m1_with_cookie, make_cookie, message_type, split_m1_with_cookie)
 from uavsec.crypto.keys import subkey
 from uavsec.crypto.pki import PinnedTrust
 from uavsec.pipeline import Receiver, Sender
@@ -217,7 +220,8 @@ class UdpSender:
     trust: pki.PinnedTrust / pki.CaTrust ya da (geriye uyum) YKİ'nin Ed25519 açık anahtarı.
     protect: kopya/FEC politikası (bkz. PROTECT). interleave=True: kopyalar bir sonraki paketin
     ardından gönderilir (öbek kayıplara karşı zamana yayma).
-    pq: ML-KEM-768 hibrit el sıkışma (varsayılan açık). pq_identity: ML-DSA-65 ile hibrit GOP imzası.
+    pq: ML-KEM-768 hibrit el sıkışma (varsayılan açık). pq_identity: ML-DSA-65 gizli anahtarı verilirse
+    hem el sıkışma kimlik imzaları (M1/M3) hem GOP imzaları hibrit (Ed25519 + ML-DSA-65) olur.
     """
 
     def __init__(self, addr, identity, trust, alg="aes-gcm", gop_size=30,
@@ -252,8 +256,9 @@ class UdpSender:
         self.frame_seqs: list[int] = []        # her video karesinin seq numarası (analiz için)
 
     def handshake(self, retries: int = 20, interval: float = 0.5):
-        hs = DroneHandshake(self._id, self._trust, self._cert, pq=self._pq)
+        hs = DroneHandshake(self._id, self._trust, self._cert, pq=self._pq, pq_identity=self._pq_identity)
         m1 = fragment(0, hs.message1(), magic=HS_MAGIC)   # yeniden gönderimlerde AYNI M1
+        cookie_mid = 100
         reasm = Reassembler(magic=HS_MAGIC)
         self.sock.settimeout(interval)
         for _ in range(retries):
@@ -266,7 +271,16 @@ class UdpSender:
                 except (TimeoutError, ConnectionResetError):   # Windows: ICMP port unreachable
                     break
                 msg = reasm.feed(data)
-                if msg is None or message_type(msg) != T2:
+                if msg is None:
+                    continue
+                if message_type(msg) == T_COOKIE and len(msg) == 3 + COOKIE_LEN:
+                    # YKİ adres kanıtı istiyor: çerezi M1'e ekleyip hemen yeniden gönder
+                    cookie_mid += 1
+                    m1 = fragment(cookie_mid, m1_with_cookie(msg[3:], hs.message1()), magic=HS_MAGIC)
+                    for d in m1:
+                        self.sock.sendto(d, self.addr)
+                    continue
+                if message_type(msg) != T2:
                     continue
                 self.result, m3 = hs.process_message2(msg)      # MITM / sertifika -> HandshakeError
                 for copy in range(3):                            # M3 kaybolmasın diye 3 kopya
@@ -319,6 +333,9 @@ class UdpSender:
             self._emit(pkt, self.sig_copies if i > 0 else self.key_copies)
 
     def close(self) -> None:
+        if self.tx is None:                    # el sıkışma hiç tamamlanmadı: gönderilecek oturum yok
+            self.sock.close()
+            return
         sig = self.tx.flush()
         if sig is not None:
             self._emit(sig, self.sig_copies)
@@ -355,12 +372,19 @@ class UdpReceiver:
     max_age_ms: el sıkışmada ölçülen saat farkına göre gecikmiş kareleri teslim etme.
     hs_rate / hs_burst: saniyede işlenecek en fazla el sıkışma (imza doğrulama + ML-KEM) — sahte
     M1 seline karşı hız sınırı.
+    cookie: True ise (varsayılan) ilk M1'e durumsuz bir çerezle yanıt verilir; pahalı iş ancak çerezi
+    geri getiren (yani kaynak adresi gerçek olan) İHA için yapılır. pq_identity: YKİ'nin ML-DSA-65
+    anahtarı (M2 kimlik imzası hibrit olur).
     """
 
     def __init__(self, identity, trust, port: int = 5600, host: str = "0.0.0.0", alg: str = "aes-gcm",
                  delivery: str = "immediate", cert: bytes = b"", require_pq: bool = True,
-                 max_age_ms: float | None = None, hs_rate: float = 10.0, hs_burst: int = 20):
+                 max_age_ms: float | None = None, hs_rate: float = 10.0, hs_burst: int = 20,
+                 cookie: bool = True, pq_identity=None):
         self._id = identity
+        self._pq_identity = pq_identity
+        self._cookie_secret = os.urandom(32) if cookie else None
+        self.cookies_sent = 0
         self._trust = _as_trust(trust)
         self._cert = cert
         self._require_pq = require_pq
@@ -407,7 +431,19 @@ class UdpReceiver:
                 continue
             typ = message_type(msg)
             try:
-                if typ == 1:
+                if typ == T1 and self._cookie_secret is not None and not (gcs is not None and src == pending_src):
+                    # Adres kanıtlanmadı: hiçbir durum tutmadan yalnız çerez yolla (tek HMAC maliyeti)
+                    c = make_cookie(self._cookie_secret, src, msg)
+                    self.cookies_sent += 1
+                    for d in fragment(0xC0_0C1E, cookie_message(c), magic=HS_MAGIC):   # M2 (id 0) ile çakışmasın
+                        self.sock.sendto(d, src)
+                    continue
+                if typ == T1_COOKIE:
+                    cookie, msg = split_m1_with_cookie(msg)
+                    if self._cookie_secret is None or not check_cookie(self._cookie_secret, src, msg, cookie):
+                        raise HandshakeError("çerez geçersiz veya süresi dolmuş")
+                    typ = T1
+                if typ == T1:
                     if gcs is not None and src == pending_src:
                         m2 = gcs.process_message1(msg)            # aynı M1 ise önbellekten aynı M2
                     elif not self._bucket.take():
@@ -416,7 +452,8 @@ class UdpReceiver:
                             on_reject(src, f"hız sınırı aşıldı ({self.rate_limited} el sıkışma atlandı)")
                         continue
                     else:
-                        gcs = GcsHandshake(self._id, self._trust, self._cert, self._require_pq)
+                        gcs = GcsHandshake(self._id, self._trust, self._cert, self._require_pq,
+                                           pq_identity=self._pq_identity)
                         m2 = gcs.process_message1(msg)
                         pending_src = src
                     for d in fragment(0, m2, magic=HS_MAGIC):
@@ -436,7 +473,7 @@ class UdpReceiver:
                 self.last_handshake_error = str(e)
                 if on_reject:
                     on_reject(src, str(e))
-                if typ == 1 and src == pending_src:
+                if typ in (T1, T1_COOKIE) and src == pending_src:
                     gcs, pending_src = None, None
         raise TimeoutError("İHA'dan el sıkışma tamamlanmadı" +
                            (f" (son hata: {self.last_handshake_error})" if self.last_handshake_error else ""))

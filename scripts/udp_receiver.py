@@ -32,17 +32,21 @@ def main():
     ap.add_argument("--max-age-ms", type=float, default=None,
                     help="el sıkışmadakinin üzerine bu kadar ms'den fazla gecikmiş kareyi gösterme (gecikme saldırısı)")
     ap.add_argument("--allow-classic", action="store_true", help="ML-KEM'siz (klasik) el sıkışmayı kabul et")
+    ap.add_argument("--no-cookie", action="store_true",
+                    help="durumsuz çerez adımını kapat (adres kanıtı istemeden M1 işle; yalnız deney için)")
     a = ap.parse_args()
 
     m = load_material(a.keys, "gcs")
     r = UdpReceiver(m.identity, m.trust, a.port, a.host, a.alg, delivery=a.delivery, cert=m.cert,
-                    require_pq=not a.allow_classic, max_age_ms=a.max_age_ms)
+                    require_pq=not a.allow_classic, max_age_ms=a.max_age_ms, pq_identity=m.pq_identity,
+                    cookie=not a.no_cookie)
     print(f"{a.host}:{r.port} dinleniyor ({a.delivery} teslim, güven={m.mode}"
           f"{f', iptal edilen {m.revoked}' if m.mode == 'ca' else ''}), İHA bekleniyor ...")
     res = r.handshake(on_reject=lambda src, err: print(f"  REDDEDİLDİ {src[0]}:{src[1]} — {err}"))
     print(f"Oturum kuruldu: {res.keys.session_id.hex()}  İHA={r.peer[0]}:{r.peer[1]}  "
           f"anahtar değişimi={'X25519+ML-KEM-768' if res.pq else 'X25519'}  "
-          f"GOP imzası={'Ed25519 + ML-DSA-65 (zorunlu)' if res.peer_pq_identity else 'Ed25519'}")
+          f"kimlik + GOP imzası={'Ed25519 + ML-DSA-65 (zorunlu)' if res.peer_pq_identity else 'Ed25519'}"
+          f"{f'  çerez gönderildi={r.cookies_sent}' if r.cookies_sent else ''}")
 
     writer, n = None, 0
     dec = AutoDecoder()                       # JPEG / H.264 otomatik algılanır
@@ -80,7 +84,7 @@ def main():
           f" sıçrama={s.rejected_jump} gecikmiş={s.frames_stale}")
     print(f"GOP imzası        : tam={s.gop_ok} kısmi={s.gop_partial} GEÇERSİZ={s.gop_fail}")
     print(f"imzayla doğrulanan: {s.frames_signed}/{s.frames_ok + s.meta_ok} paket (kare + üst veri)")
-    print(f"imza alarmı       : {s.sig_alarms} (imzasız kalan kare: {s.frames_unsigned})")
+    print(f"imza alarmı       : {s.sig_alarms} (seçici düşürme şüphesi: {s.sig_alarms_selective}, imzasız kalan kare: {s.frames_unsigned})")
     print(f"sahte kare        : {s.frames_forged}")
     if a.delivery == "verified":
         print(f"teslim edilen     : {s.frames_released} (tutulan: {s.frames_withheld})")

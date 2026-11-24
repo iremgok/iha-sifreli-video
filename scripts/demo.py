@@ -52,14 +52,14 @@ def main():
     ap.add_argument("--pad", type=int, default=None, help="kareleri bu boyutun katına dolgula")
     ap.add_argument("--max-age-ms", type=float, default=None, help="gecikmiş paketleri reddet")
     ap.add_argument("--no-pq", action="store_true", help="klasik (X25519) el sıkışma")
-    ap.add_argument("--no-pq-sign", action="store_true", help="yalnız Ed25519 GOP imzası (ML-DSA yok)")
+    ap.add_argument("--no-pq-sign", action="store_true", help="yalnız Ed25519 kimlik ve GOP imzası (ML-DSA yok)")
     ap.add_argument("--save", default=None)
     a = ap.parse_args()
 
     # 1) Kimlikler (gerçekte sertifikayla dağıtılır; bkz. scripts/gen_keys.py) ve el sıkışma v2
     drone_id, gcs_id = new_identity(), new_identity()
     drone_pq = None if a.no_pq_sign else MLDSA65PrivateKey.generate()
-    rd, rg = local_handshake(drone_id, gcs_id, pq=not a.no_pq,
+    rd, rg = local_handshake(drone_id, gcs_id, pq=not a.no_pq, drone_pq_id=drone_pq,
                              gcs_trust=PinnedTrust(drone_id.public_key(),
                                                    drone_pq.public_key() if drone_pq else None))
     assert rd.keys == rg.keys
@@ -177,7 +177,7 @@ def main():
           f"  gecikmiş={s.frames_stale}")
     print(f"[GOP imza]  tam={s.gop_ok}  kısmi={s.gop_partial}  GEÇERSİZ={s.gop_fail}"
           f"  (imzayla doğrulanan paket: {s.frames_signed}/{s.frames_ok + s.meta_ok})")
-    print(f"[alarm]     imza alarmı={s.sig_alarms} (imzasız kare {s.frames_unsigned})  sahte kare={s.frames_forged}")
+    print(f"[alarm]     imza alarmı={s.sig_alarms} (seçici düşürme şüphesi {s.sig_alarms_selective}, imzasız kare {s.frames_unsigned})  sahte kare={s.frames_forged}")
     print(f"[teslim]    {a.delivery}: {delivered} kare uygulamaya/ekrana verildi"
           + (f" (tutulan {s.frames_withheld})" if a.delivery == "verified" else ""))
     if a.klv:

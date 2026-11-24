@@ -100,10 +100,14 @@ def pki(ids):
 
 def test_ca_handshake_carries_mldsa_key(ids, pki):
     ca, dc, gc, dpq = pki
-    rd, rg = local_handshake(*ids, drone_cert=dc, gcs_cert=gc,
+    rd, rg = local_handshake(*ids, drone_cert=dc, gcs_cert=gc, drone_pq_id=dpq,
                              drone_trust=CaTrust(ca.public_key()), gcs_trust=CaTrust(ca.public_key()))
     assert rd.keys == rg.keys
     assert rg.peer_pq_identity.public_bytes_raw() == dpq.public_key().public_bytes_raw()
+    # Sertifika ML-DSA anahtarı taşıyorsa İHA'nın ML-DSA kimlik imzası zorunludur (düşürme engeli)
+    with pytest.raises(HandshakeError, match="ML-DSA-65 imzası eksik"):
+        local_handshake(*ids, drone_cert=dc, gcs_cert=gc,
+                        drone_trust=CaTrust(ca.public_key()), gcs_trust=CaTrust(ca.public_key()))
 
 
 def test_revoked_drone_rejected(ids, pki):
@@ -352,7 +356,8 @@ def test_udp_interleave_and_metadata():
 def test_udp_handshake_rate_limit():
     """Sahte M1 seli: hız sınırı imza doğrulama / ML-KEM işini sınırlar."""
     drone, gcs, mallory = new_identity(), new_identity(), new_identity()
-    r = UdpReceiver(gcs, drone.public_key(), port=0, host="127.0.0.1", hs_rate=1, hs_burst=3)
+    r = UdpReceiver(gcs, drone.public_key(), port=0, host="127.0.0.1", hs_rate=1, hs_burst=3,
+                    cookie=False)
     t = threading.Thread(target=lambda: _swallow(r.handshake, 2), daemon=True)
     t.start()
     import socket as _s

@@ -115,3 +115,19 @@ def test_no_false_alarm_with_frame_loss(stream):
     rx, shown = _run(kg, d, video_only_drop, "verified")
     assert rx.stats.sig_alarms == 0
     assert rx.stats.frames_released == rx.stats.frames_ok == len(shown) < 60
+
+
+def test_alarm_classifies_selective_signature_drop(stream):
+    """Yalnız imza paketleri silinmişse alarm 'seçici düşürme' olarak sınıflanır."""
+    d, _, kg, _, pkts = stream
+    rx, _ = _run(kg, d, attacks.drop_signatures(pkts), "immediate")
+    assert rx.stats.sig_alarms == 1 and rx.stats.sig_alarms_selective == 1
+    assert any("seçici" in e for e in rx.stats.events)
+
+
+def test_alarm_with_channel_loss_not_called_selective(stream):
+    """İmzalarla birlikte veri paketleri de kaybolmuşsa alarm kanal kaybı olarak işaretlenir."""
+    d, _, kg, _, pkts = stream
+    rx, _ = _run(kg, d, attacks.drop(attacks.drop_signatures(pkts), rate=0.2, seed=3), "immediate")
+    assert rx.stats.sig_alarms >= 1 and rx.stats.sig_alarms_selective == 0
+    assert any("kanal kaybı" in e for e in rx.stats.events)

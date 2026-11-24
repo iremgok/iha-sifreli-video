@@ -50,7 +50,7 @@ def main():
     ap.add_argument("--pad", type=int, default=None, help="kareleri bu boyutun katına dolgula (trafik analizi)")
     ap.add_argument("--klv", action="store_true", help="her kareyle SENTETİK KLV telemetri gönder (imzalı)")
     ap.add_argument("--no-pq", action="store_true", help="ML-KEM'siz klasik el sıkışma (YKİ reddeder)")
-    ap.add_argument("--no-pq-sign", action="store_true", help="ML-DSA olmadan yalnız Ed25519 GOP imzası")
+    ap.add_argument("--no-pq-sign", action="store_true", help="ML-DSA olmadan yalnız Ed25519 imza (YKİ sertifikada ML-DSA görürse el sıkışmayı reddeder)")
     a = ap.parse_args()
 
     m = load_material(a.keys, "drone")
