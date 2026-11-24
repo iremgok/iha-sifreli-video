@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 
 from cryptography.exceptions import InvalidTag
 
-from iha_video_sifrele import transform
+from iha_video_sifrele import SALT_SIZE, derive_key, transform
 
 
 MP4_ENCODING = (
@@ -68,34 +68,75 @@ def split_video(source, work, seconds):
     return segments
 
 
-def encrypt(source, staging, work, password, seconds):
+SALT_FILE = "anahtar.salt"
+MANIFEST_CONTEXT = b"manifest"
+
+
+def segment_context(number):
+    """Segmentin sıra numarası anahtar türetmeye ve AAD'ye girer (yer değiştirme saldırısı)."""
+    return b"segment|" + number.to_bytes(8, "big")
+
+
+def master_key(password, salt):
+    """Parola işi (scrypt) tüm klasör için BİR kez yapılır; segment anahtarları HKDF ile türetilir."""
+    return derive_key(password, salt)
+
+
+def encrypt_segments(segments, staging, work, password):
+    salt = os.urandom(SALT_SIZE)
+    (staging / SALT_FILE).write_bytes(salt)
+    master = master_key(password, salt)
     checksums = []
-    for segment in split_video(source, work, seconds):
-        encrypted = staging / segment.with_suffix(".enc").name
-        transform(segment, encrypted, password, decrypt=False)
+    for number, segment in enumerate(segments):
+        encrypted = staging / f"segment-{number:06d}.enc"
+        transform(segment, encrypted, None, decrypt=False, master=master,
+                  context=segment_context(number))
         checksums.append(digest(encrypted))
         segment.unlink()
     manifest = work / "manifest-source.json"
-    manifest.write_text(json.dumps(checksums), encoding="utf-8")
-    transform(manifest, staging / "manifest.enc", password, decrypt=False)
+    manifest.write_text(json.dumps({"segment_sayisi": len(checksums), "sha256": checksums}),
+                        encoding="utf-8")
+    transform(manifest, staging / "manifest.enc", None, decrypt=False, master=master,
+              context=MANIFEST_CONTEXT)
+    manifest.unlink()
     return len(checksums)
 
 
+def encrypt(source, staging, work, password, seconds):
+    return encrypt_segments(split_video(source, work, seconds), staging, work, password)
+
+
 def decrypt(source, staging, work, password, index):
+    salt = (source / SALT_FILE).read_bytes()
+    if len(salt) != SALT_SIZE:
+        raise ValueError("Anahtar tuzu dosyası bozuk.")
+    master = master_key(password, salt)
     manifest = work / "manifest.json"
-    transform(source / "manifest.enc", manifest, password, decrypt=True)
-    checksums = json.loads(manifest.read_text(encoding="utf-8"))
+    transform(source / "manifest.enc", manifest, None, decrypt=True, master=master,
+              context=MANIFEST_CONTEXT)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
     manifest.unlink()
+    checksums = data["sha256"]
+    if data["segment_sayisi"] != len(checksums):
+        raise ValueError("Manifest tutarsız.")
     if index is not None and not 0 <= index < len(checksums):
         raise ValueError(f"Segment numarası 0–{len(checksums) - 1} aralığında olmalı.")
+    if index is None:
+        extra = sorted(p.name for p in source.glob("segment-*.enc")
+                       if int(p.stem.split("-")[1]) >= len(checksums))
+        if extra:
+            raise ValueError(f"Manifestte olmayan segment var: {extra[0]}")
     indices = range(len(checksums)) if index is None else [index]
     for number in indices:
         name = f"segment-{number:06d}"
         encrypted = source / f"{name}.enc"
+        if not encrypted.is_file():
+            raise ValueError(f"Segment eksik (kırpılmış kayıt?): {name}")
         if digest(encrypted) != checksums[number]:
             raise ValueError(f"Segment değiştirilmiş veya yanlış sırada: {name}")
         output = staging / f"{name}.mp4"
-        transform(encrypted, output, password, decrypt=True)
+        transform(encrypted, output, None, decrypt=True, master=master,
+                  context=segment_context(number))
         if digest(encrypted) != checksums[number]:
             raise ValueError(f"Segment işlem sırasında değişti: {name}")
     return len(indices)

@@ -107,21 +107,33 @@ edildi. Referans koşu: 60/60 kare kabul, 6/6 GOP tam doğrulandı. Testler `tes
 | FEC iletime bağlı değildi | `--protect fec` | `test_udp_fec_reduces_loss` |
 | Ayrıştırıcılar sınanmamıştı | Bulanıklaştırma testleri (2.800+ rastgele girdi) | `test_fuzz.py` |
 
-### 2.6 Kalan sınırlamalar
+### 2.6 Üçüncü tur (kapatılan açıklar)
+
+| Önceki açık | Çözüm | Kanıt |
+|---|---|---|
+| El sıkışma kimlik imzaları yalnız Ed25519 | M1/M3 (İHA) ve M2 (YKİ) tarafın ML-DSA-65 anahtarı varsa ayrıca ML-DSA ile imzalanır; sertifikada ML-DSA anahtarı varsa imza zorunlu, bayrağı silmek Ed25519 imzasını bozar | `test_hybrid_identity_both_sides`, `test_stripped_mldsa_signature_rejected`, `test_missing_mldsa_signature_rejected_when_key_known` |
+| Durumsuz çerez yok | YKİ ilk M1'e HMAC çereziyle yanıt verir (adres ‖ 30 sn dilim ‖ M1 özeti); imza/sertifika/ML-KEM işi ancak çerezi geri getiren adres için yapılır | `test_udp_spoofed_hello_flood_costs_no_signature_work`, `test_cookie_binds_address_message_and_time` |
+| İmza alarmı kayıpla saldırıyı ayırmıyordu | Alarm kapanırken eksik seq deseni incelenir: yalnız imza yuvaları eksikse "seçici düşürme (saldırı şüphesi)", başka kayıp varsa "kanal kaybı olabilir" | `test_alarm_classifies_selective_signature_drop`, `test_alarm_with_channel_loss_not_called_selective` |
+| Akış sonundaki eksik GOP imzalanmıyordu (adli modda son kareler gösterilmiyordu) | `Sender.flush()` son grubun imzasını üretir; demo ve UDP kapanışta gönderir (Y. Orman) | `test_clean_shutdown_delivers_every_frame_in_verified_mode` |
+| Kayıtlı video segmentlerinde sıra bağlı değildi | Segment numarası HKDF bilgisine ve AAD'ye girer; scrypt klasör başına bir kez | `tests/test_segment.py` |
+
+### 2.7 Kalan sınırlamalar
 
 1. **Donanım güvenliği yok:** gizli anahtarlar parolalı dosyada; TPM / secure element / HSM kullanılmıyor.
-2. **El sıkışma kimlik imzaları yalnız Ed25519** (GOP imzaları hibrit). Aktif bir kuantum saldırganı el sıkışma
-   anında kimlik taklidi yapabilir; "şimdi kaydet, sonra çöz" saldırısı ML-KEM ile engellendi.
-3. **Çerez (stateless cookie) yok:** sahte kaynak adresli M1 seli hız sınırını doldurup meşru İHA'yı geciktirebilir.
-4. **Üst veri sızıntısı:** paket zamanlaması, I-kare periyodu, seçici moddaki şifreli satır indeksi görünür;
+2. **Çerez yalnız adres kanıtı verir:** gerçek adresinden M1 seli yapan saldırgan (çerezi alabilen) hız sınırına
+   takılır ama meşru İHA'nın el sıkışmasını geciktirebilir.
+3. **Üst veri sızıntısı:** paket zamanlaması, I-kare periyodu, seçici moddaki şifreli satır indeksi görünür;
    sabit bit hızı (CBR) uygulanmadı.
-5. **Tazelik kontrolü el sıkışmadaki gecikmeyi referans alır:** el sıkışma sırasında gecikme saldırısı yapan
+4. **Tazelik kontrolü el sıkışmadaki gecikmeyi referans alır:** el sıkışma sırasında gecikme saldırısı yapan
    saldırgan referansı kaydırabilir; saat kayması uzun görevlerde birikir. Kesin çözüm: güvenilir zaman (GPS/PTP).
-6. **İçeriden saldırgan (oturum anahtarlı)** sıçrama sınırı içinde hizmet engelleme yapabilir; sahte kare kabulü yoktur.
-7. **Kayıplı kanalda imza alarmı** gerçek kayıpta da çalar (saldırıdan ayırt edilemez); `--protect key|fec` azaltır.
-8. **Biçimsel doğrulama yok:** el sıkışma Tamarin/ProVerif ile modellenmedi; protokol hâlâ özgün bir tasarım
+5. **İçeriden saldırgan (oturum anahtarlı)** sıçrama sınırı içinde hizmet engelleme yapabilir; sahte kare kabulü yoktur.
+6. **Alarm sınıflandırması sezgiseldir:** imzaları düşürürken veri paketlerini de düşüren saldırgan kanal kaybı gibi
+   görünebilir; alarm yine verilir, yalnız etiketi "kanal kaybı olabilir" olur.
+7. **Biçimsel doğrulama yok:** el sıkışma Tamarin/ProVerif ile modellenmedi; protokol hâlâ özgün bir tasarım
    (SRTP/DTLS gibi standartların yerine geçmez).
-9. **Kapsam dışı:** kontrol kanalı (MAVLink), GPS sahteleme, telsiz karıştırma, gerçek telsiz ve gömülü donanım testleri.
+8. **Deney kapsamı:** performans tablosu 7 dizide, sızıntı/ROI/kayıp deneyleri tek dizide (`uav0000086`) yapıldı.
+9. **Kapsam dışı:** kontrol kanalı (MAVLink), GPS sahteleme, telsiz karıştırma, H.265/AV1, gerçek telsiz ve gömülü
+   donanım testleri.
 
 ## 3. Kaynakça (IEEE biçimi)
 

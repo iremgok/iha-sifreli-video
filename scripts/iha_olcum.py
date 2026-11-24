@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import json
 import math
+import os
 from pathlib import Path
 import secrets
 from tempfile import TemporaryDirectory
@@ -11,8 +12,8 @@ from time import perf_counter
 
 from cryptography.exceptions import InvalidTag
 
-from iha_segment import digest, split_video
-from iha_video_sifrele import HEADER_SIZE, TAG_SIZE, transform
+from iha_segment import digest, master_key, segment_context, split_video
+from iha_video_sifrele import HEADER_SIZE, SALT_SIZE, TAG_SIZE, transform
 
 
 def sample_metrics(path, offset, size):
@@ -39,29 +40,43 @@ def sample_metrics(path, offset, size):
     }
 
 
-def rejected(source, destination, password):
+def rejected(source, destination, master, context):
     try:
-        transform(source, destination, password, decrypt=True)
+        transform(source, destination, None, decrypt=True, master=master, context=context)
     except (InvalidTag, ValueError):
         return not destination.exists()
     return False
 
 
 def measure(video, work, seconds):
-    password = secrets.token_urlsafe(32)
     start = perf_counter()
     segments = split_video(video, work, seconds)
     split_seconds = perf_counter() - start
+    result = measure_segments(segments, work)
+    result.update({"input": video.name, "input_bytes": video.stat().st_size,
+                   "target_segment_seconds": seconds, "segmentation_seconds": split_seconds})
+    return result
+
+
+def measure_segments(segments, work):
+    """Segment başına şifreleme/çözme süresi, birebir dönüş ve bütünlük denemeleri."""
+    password = secrets.token_urlsafe(32)
+    salt = os.urandom(SALT_SIZE)
+    start = perf_counter()
+    master = master_key(password, salt)                 # scrypt: tüm klasör için bir kez
+    kdf_seconds = perf_counter() - start
     rows = []
-    for segment in segments:
+    checks, metrics = {}, {}
+    for number, segment in enumerate(segments):
+        ctx = segment_context(number)
         encrypted = work / "encrypted.enc"
         restored = work / "restored.mp4"
         size = segment.stat().st_size
         start = perf_counter()
-        transform(segment, encrypted, password, decrypt=False)
+        transform(segment, encrypted, None, decrypt=False, master=master, context=ctx)
         encrypt_seconds = perf_counter() - start
         start = perf_counter()
-        transform(encrypted, restored, password, decrypt=True)
+        transform(encrypted, restored, None, decrypt=True, master=master, context=ctx)
         decrypt_seconds = perf_counter() - start
         original_digest = digest(segment)
         restored_digest = digest(restored)
@@ -80,18 +95,22 @@ def measure(video, work, seconds):
                 "plaintext": sample_metrics(segment, 0, size),
                 "ciphertext": sample_metrics(encrypted, HEADER_SIZE, size),
             }
-            checks = {"changed_password_rejected": rejected(encrypted, restored, password + "x")}
+            checks = {
+                "changed_password_rejected": rejected(encrypted, restored,
+                                                      master_key(password + "x", salt), ctx),
+                "swapped_segment_rejected": rejected(encrypted, restored, master, segment_context(number + 1)),
+            }
             with encrypted.open("r+b") as stream:
                 stream.seek(HEADER_SIZE)
                 byte = stream.read(1)
                 stream.seek(HEADER_SIZE)
                 stream.write(bytes([byte[0] ^ 1]))
-            checks["changed_ciphertext_rejected"] = rejected(encrypted, restored, password)
+            checks["changed_ciphertext_rejected"] = rejected(encrypted, restored, master, ctx)
             with encrypted.open("r+b") as stream:
                 stream.seek(HEADER_SIZE)
                 stream.write(byte)
                 stream.truncate(HEADER_SIZE + size + TAG_SIZE - 1)
-            checks["truncated_ciphertext_rejected"] = rejected(encrypted, restored, password)
+            checks["truncated_ciphertext_rejected"] = rejected(encrypted, restored, master, ctx)
             if not all(checks.values()):
                 raise ValueError("Bütünlük kontrollerinden en az biri başarısız.")
         encrypted.unlink()
@@ -100,14 +119,13 @@ def measure(video, work, seconds):
     encrypt_total = sum(row["encrypt_seconds"] for row in rows)
     decrypt_total = sum(row["decrypt_seconds"] for row in rows)
     return {
-        "input": video.name, "input_bytes": video.stat().st_size,
-        "target_segment_seconds": seconds, "segmentation_seconds": split_seconds,
         "segment_count": len(rows), "segment_total_bytes": total_bytes,
+        "kdf_seconds": kdf_seconds,
         "encrypt_total_seconds": encrypt_total, "decrypt_total_seconds": decrypt_total,
-        "encrypt_mib_per_second": total_bytes / (1024**2 * encrypt_total),
-        "decrypt_mib_per_second": total_bytes / (1024**2 * decrypt_total),
+        "encrypt_mib_per_second": total_bytes / (1024**2 * max(encrypt_total, 1e-9)),
+        "decrypt_mib_per_second": total_bytes / (1024**2 * max(decrypt_total, 1e-9)),
         "segment_overhead_bytes": sum(row["overhead_bytes"] for row in rows),
-        "scope": "Per-segment operations including scrypt and file I/O, excluding manifest",
+        "scope": "Segment başına HKDF + AES-256-GCM + dosya G/Ç; scrypt (kdf_seconds) ve manifest hariç",
         "checks": checks, "first_segment_sample": metrics, "segments": rows,
     }
 

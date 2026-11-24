@@ -1,13 +1,13 @@
 # Canlı Demo Runbook — İHA'larda Şifreli Video İletimi
 
 Sınav/jüri sunumunda adım adım takip edilecek. Bütün komutlar **PowerShell**'de ve **proje kök klasöründe**
-(`D:\iha-sifreli-video`) çalıştırılır. Aşağıdaki çıktıların hepsi bu makinede gerçekten alındı.
+(projenin açıldığı klasör, örn. `C:\iha-sifreli-video`) çalıştırılır. Aşağıdaki çıktılar geliştirme makinesinde gerçekten alındı.
 Oturum kimliği, süreler (ms/µs) ve FPS her çalıştırmada biraz değişir; diğer sayılar aynı kalır.
 
 | Bölüm | Ne gösteriliyor | Süre |
 |---|---|---|
 | 0. Hazırlık | Ortam, ön kontrol | sunumdan önce |
-| 1. Kurulum kontrolü | Sanal ortam + 106 test | ~15 sn |
+| 1. Kurulum kontrolü | Sanal ortam + 127 test | ~15 sn |
 | Adım 1 | VisDrone kareleri + ROI maskeleme | ~45 sn |
 | Adım 2 | H.264 slice tabanlı seçici şifreleme + bant genişliği | ~5 sn (+ isteğe bağlı 15 sn canlı UDP) |
 | Adım 2c–2d (isteğe bağlı) | İçeriden sahte kare, sahte telemetri, gecikme, iptal | ~15 sn |
@@ -20,7 +20,7 @@ Oturum kimliği, süreler (ms/µs) ve FPS her çalıştırmada biraz değişir; 
 
 - [ ] Kurulum (internet gerekir, yalnızca bir kez, ~1,5 dk):
   ```powershell
-  cd D:\iha-sifreli-video
+  cd <proje-klasoru>
   python -m venv .venv
   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
   ```
@@ -53,12 +53,12 @@ Oturum kimliği, süreler (ms/µs) ve FPS her çalıştırmada biraz değişir; 
 ## 1. Ortamın hazırlanması ve sanal ortamın aktifleştirilmesi
 
 ```powershell
-cd D:\iha-sifreli-video
+cd <proje-klasoru>
 ```
 ```powershell
 .\.venv\Scripts\Activate.ps1
 ```
-Komut istemi `(.venv) PS D:\iha-sifreli-video>` olmalı.
+Komut isteminin başında `(.venv)` görünmeli.
 
 > **Activate.ps1 "betik çalıştırma devre dışı" hatası verirse** (yalnız bu pencere için geçerli, kalıcı değil):
 > ```powershell
@@ -79,7 +79,7 @@ python -m pytest -q
 ```
 ........................................................................ [ 67%]
 ..................................                                       [100%]
-106 passed in 7.36s
+127 passed in 15.10s
 ```
 
 **Jüriye söyle:**
@@ -183,7 +183,7 @@ python scripts\udp_sender.py --port 5600 --video data\processed\sample.mp4 --cod
 ```
 **Beklenen (Terminal 2):**
 ```
-Oturum kuruldu: 297a660d2bada096  anahtar değişimi=X25519+ML-KEM-768  güven=ca  GOP imzası=Ed25519 + ML-DSA-65
+Oturum kuruldu: 297a660d2bada096  anahtar değişimi=X25519+ML-KEM-768  güven=ca  kimlik + GOP imzası=Ed25519 + ML-DSA-65
   alg=aes-gcm  codec=h264  koruma=none  şifreleme=slicehdr  dolgu=yok  KLV=kapalı
 300 kare / 10.0 s  (30.0 FPS)
 datagram: 4913  benzetimle düşürülen: 0
@@ -331,7 +331,7 @@ start results\selective_encryption.png
 |---|---|
 | `Activate.ps1 ... betik çalıştırma devre dışı` | `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` (yalnız bu pencere) |
 | `ModuleNotFoundError: av / cv2 / ...` | Sanal ortam aktif değil → komut isteminde `(.venv)` var mı? Yoksa `.\.venv\Scripts\Activate.ps1` |
-| `FileNotFoundError ... annotations` veya `Dizi klasörü bulunamadı` | Yanlış klasördesin → `cd D:\iha-sifreli-video` |
+| `FileNotFoundError ... annotations` veya `Dizi klasörü bulunamadı` | Yanlış klasördesin → proje kök klasörüne `cd` ile geç |
 | `OSError ... address already in use` (UDP) | Önceki alıcı açık kalmış: pencereyi kapat ya da `--port 5601` |
 | UDP alıcı `İHA bekleniyor ...`da kalıyor | Önce alıcıyı, sonra göndericiyi başlattın mı? Portlar aynı mı? |
 | Türkçe karakterler `�` görünüyor | `$env:PYTHONIOENCODING = "utf-8"` |
@@ -353,4 +353,4 @@ sayılar birkaç birim değişir, sonuçların yönü aynı kalır).
 | Paket kaybında ne oluyor? | Kare başı özet listesiyle gelen her kare ayrı doğrulanıyor; ilk tasarımda (tek kök) %0,5 kayıpta imzalar %0'a düşüyordu (`signature_design.png`). |
 | Paket kaybına karşı ne yaptınız? | `--protect fec`: her 4 parçaya 1 XOR parite (+%28 bant). %1 bağımsız kayıpta bozulmadan izlenemeyen kare %93 → %7; kopya ×2 (+%100) %6. Öbek kayıpta FEC zayıflar (%45); zamana yayılmış kopyalar en iyisi (%0,8) (`loss_sweep.png`, `results/gilbert*`). |
 | NPCR neden ~0? | AES-CTR/GCM akış şifresi; düz metnin 1 biti şifreli metnin 1 bitini değiştirir. Güvenlik benzersiz nonce'tan gelir; bu ölçüt modern şifreler için uygun değil. |
-| Gerçek İHA'da çalışır mı? | Protokol taşıma bağımsız (UDP); loopback'te ölçüldü. Sertifika/iptal (sade bir PKI) var; iki bilgisayar/telsiz testi, gömülü donanım ve TPM/secure element kapsam dışı (`docs/rapor/guvenlik_analizi.md` 2.6). |
+| Gerçek İHA'da çalışır mı? | Protokol taşıma bağımsız (UDP); loopback'te ölçüldü. Sertifika/iptal (sade bir PKI) var; iki bilgisayar/telsiz testi, gömülü donanım ve TPM/secure element kapsam dışı (`docs/rapor/guvenlik_analizi.md` 2.7). |

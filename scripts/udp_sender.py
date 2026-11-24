@@ -62,7 +62,7 @@ def main():
     r = s.handshake()
     sign = "Ed25519 + ML-DSA-65" if (m.pq_identity is not None and not a.no_pq_sign) else "Ed25519"
     print(f"Oturum kuruldu: {r.keys.session_id.hex()}  anahtar değişimi={'X25519+ML-KEM-768' if r.pq else 'X25519'}"
-          f"  güven={m.mode}  GOP imzası={sign}")
+          f"  güven={m.mode}  kimlik + GOP imzası={sign}")
     print(f"  alg={a.alg}  codec={a.codec}  koruma={a.protect}  şifreleme={a.encrypt}"
           f"  dolgu={a.pad or 'yok'}  KLV={'açık' if a.klv else 'kapalı'}")
 

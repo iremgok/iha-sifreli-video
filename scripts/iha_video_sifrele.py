@@ -8,7 +8,9 @@ from pathlib import Path
 import tempfile
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
 MAGIC = b"IHAVID\x01"
@@ -21,11 +23,25 @@ MAX_VIDEO_SIZE = (1 << 36) - 32
 
 
 def derive_key(password, salt):
+    """Paroladan anahtar (scrypt, ≈128 MiB bellek): parola tahminini pahalılaştırır."""
     return scrypt(password.encode("utf-8"), salt=salt, n=1 << 17, r=8,
                   p=1, dklen=32, maxmem=256 * 1024 * 1024)
 
 
-def transform(source, destination, password, decrypt):
+def file_key(master, salt, context):
+    """Ana anahtardan dosyaya özgü anahtar (HKDF). Parola işi (scrypt) bir kez yapılır."""
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt,
+                info=b"IHAVID dosya anahtari|" + context).derive(master)
+
+
+def transform(source, destination, password, decrypt, *, master=None, context=b""):
+    """Tek dosyayı şifreler/çözer.
+
+    master verilmezse anahtar paroladan (scrypt) türetilir: tek dosya modu.
+    master verilirse (segment modu) anahtar HKDF(master, salt, context) olur ve context ayrıca
+    AAD'ye eklenir. context segmentin sıra numarasını taşır: segmentlerin yerini değiştirmek
+    veya bir segmenti başka bir numarayla çözmeye çalışmak etiket hatası verir.
+    """
     with source.open("rb") as video:
         size = os.fstat(video.fileno()).st_size
         if decrypt:
@@ -46,10 +62,13 @@ def transform(source, destination, password, decrypt):
 
         salt = header[len(MAGIC):len(MAGIC) + SALT_SIZE]
         nonce = header[-NONCE_SIZE:]
-        cipher = Cipher(algorithms.AES(derive_key(password, salt)), modes.GCM(nonce, tag))
-        context = cipher.decryptor() if decrypt else cipher.encryptor()
-        context.authenticate_additional_data(header)
+        key = derive_key(password, salt) if master is None else file_key(master, salt, context)
+        cipher = Cipher(algorithms.AES(key), modes.GCM(nonce, tag))
+        engine = cipher.decryptor() if decrypt else cipher.encryptor()
+        engine.authenticate_additional_data(header + context)
 
+        # Çözülen baytlar etiket doğrulanana dek yalnız geçici dosyada durur; etiket hatalıysa
+        # geçici klasör silinir ve hedefe hiçbir şey yazılmaz.
         with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
             temporary = Path(directory) / "video.tmp"
             with temporary.open("wb") as output:
@@ -59,13 +78,13 @@ def transform(source, destination, password, decrypt):
                     chunk = video.read(min(CHUNK_SIZE, remaining))
                     if not chunk:
                         raise ValueError("Kaynak dosya işlem sırasında kısaldı.")
-                    output.write(context.update(chunk))
+                    output.write(engine.update(chunk))
                     remaining -= len(chunk)
                 if os.fstat(video.fileno()).st_size != size:
                     raise ValueError("Kaynak dosyanın boyutu işlem sırasında değişti.")
-                output.write(context.finalize())
+                output.write(engine.finalize())
                 if not decrypt:
-                    output.write(context.tag)
+                    output.write(engine.tag)
 
             # Başka bir işlem hedefi oluşturmuşsa mevcut dosyayı koru.
             if os.name == "nt":
