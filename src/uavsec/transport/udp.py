@@ -319,6 +319,9 @@ class UdpSender:
             self._emit(pkt, self.sig_copies if i > 0 else self.key_copies)
 
     def close(self) -> None:
+        sig = self.tx.flush()
+        if sig is not None:
+            self._emit(sig, self.sig_copies)
         for d in self._delayed:
             self._send(d)
         self._delayed = []

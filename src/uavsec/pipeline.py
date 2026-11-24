@@ -78,6 +78,13 @@ class Sender:
             out.append(self.cipher.seal(self._next(), ts, FLAG_SIG, sig))
         return out
 
+    def flush(self) -> bytes | None:
+        """Kapanıştan önce, varsa son kare grubunun şifreli imza paketini döndürür."""
+        sig = self.signer.flush(self.seq - 1)
+        if sig is None:
+            return None
+        return self.cipher.seal(self._next(), time.time_ns() // 1000, FLAG_SIG, sig)
+
     def bye(self) -> bytes:
         return self.cipher.seal(self._next(), time.time_ns() // 1000, FLAG_BYE, b"")
 

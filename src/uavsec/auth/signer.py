@@ -65,8 +65,14 @@ class GopSigner:
         self._digests.append(frame_digest(packet, plaintext))
         if len(self._digests) < self._n:
             return None
+        return self.flush(seq)
+
+    def flush(self, last_seq: int) -> bytes | None:
+        """Akış sonunda varsa son, eksik dolmuş grubun imzasını üretir."""
+        if self._first is None:
+            return None
         alg = ALG_HYBRID if self._pq is not None else ALG_ED25519
-        msg = _HDR.pack(self._first, seq, alg) + b"".join(self._digests)
+        msg = _HDR.pack(self._first, last_seq, alg) + b"".join(self._digests)
         self._digests, self._first = [], None
         out = msg + self._id.sign(msg)
         if self._pq is not None:

@@ -85,6 +85,9 @@ def main():
     for img in frames(a.video, limit=a.frames):
         send(enc.encode(img))
     send(enc.flush())
+    sig = tx.flush()
+    if sig is not None:
+        channel.append(sig)
     t_enc = time.perf_counter() - t0
     wire = sum(len(p) for p in channel)
 

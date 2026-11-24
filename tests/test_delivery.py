@@ -39,6 +39,25 @@ def test_clean_stream_identical_in_both_modes(stream, delivery):
     assert rx.stats.sig_alarms == 0 and rx.stats.frames_forged == 0
 
 
+@pytest.mark.parametrize("count", [0, 30, 31])
+def test_clean_shutdown_delivers_every_frame_in_verified_mode(stream, count):
+    d, kd, kg, frames, _ = stream
+    tx = Sender(kd, d, gop_size=30)
+    frames = frames[:count]
+    packets = [pkt for frame in frames for pkt in tx.send_frame(frame)]
+    final_sig = tx.flush()
+    assert (final_sig is not None) == (count == 31)
+    if final_sig is not None:
+        packets.append(final_sig)
+    assert tx.flush() is None
+    packets.append(tx.bye())
+
+    rx, shown = _run(kg, d, packets, "verified")
+    assert rx.closed
+    assert shown == frames
+    assert rx.stats.frames_withheld == rx.stats.sig_alarms == 0
+
+
 def test_insider_forgery_shown_in_immediate_mode(stream):
     d, kd, kg, frames, pkts = stream
     rx, shown = _run(kg, d, attacks.forge_insider(pkts, kd, index=7), "immediate")
